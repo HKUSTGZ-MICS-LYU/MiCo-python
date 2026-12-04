@@ -18,7 +18,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from models import MLP, LeNet
 from MiCoCodeGen import MiCoCodeGen, MiCoTrace
-from MiCoUtils import fuse_model
+from MiCoQLayers import BitLinear
+from MiCoUtils import fuse_model, get_model_size
 
 
 class Pooling1dModel(nn.Module):
@@ -100,6 +101,38 @@ class TestMiCoCodeGenBasics(unittest.TestCase):
         self.assertIsNotNone(codegen.gm)
         self.assertEqual(codegen.align_to, 32)
     
+    def test_w32a32_keeps_native_layers_and_codegen_ops(self):
+        """W32A32 must stay FP while lower-bit layers use Bit operators."""
+        model = MLP(in_features=32, config={"Layers": [16, 10]})
+        model.set_qscheme([[32, 4], [32, 8]])
+
+        self.assertIs(type(model.layers[0]), nn.Linear)
+        self.assertFalse(isinstance(model.layers[0], BitLinear))
+        self.assertTrue(getattr(model.layers[0], "_mico_no_quantize"))
+        self.assertIsInstance(model.layers[2], BitLinear)
+        self.assertEqual(get_model_size(model), 17024)
+
+        codegen = MiCoCodeGen(model.eval())
+        codegen.forward(torch.randn(1, 32))
+        calls = {call["layer_name"]: call["function_name"] for call in codegen.forward_calls}
+
+        self.assertEqual(calls["layers_0"], "MiCo_linear_f32")
+        self.assertEqual(calls["layers_2"], "MiCo_bitlinear_f32")
+
+    def test_set_qscheme_can_restore_bit_layer_to_w32a32(self):
+        """Switching an existing Bit layer to W32A32 restores native FP."""
+        model = MLP(in_features=32, config={"Layers": [16, 10]})
+        model.set_qscheme([[8, 8], [8, 8]])
+        self.assertIsInstance(model.layers[0], BitLinear)
+        self.assertIsInstance(model.layers[2], BitLinear)
+
+        model.set_qscheme([[32, 32], [32, 32]])
+
+        self.assertIs(type(model.layers[0]), nn.Linear)
+        self.assertIs(type(model.layers[2]), nn.Linear)
+        self.assertTrue(getattr(model.layers[0], "_mico_no_quantize"))
+        self.assertTrue(getattr(model.layers[2], "_mico_no_quantize"))
+
     def test_initialization_lenet(self):
         """Test MiCoCodeGen initialization with LeNet model."""
         model = LeNet(1)
@@ -350,6 +383,22 @@ class TestMiCoCodeGenConversion(unittest.TestCase):
         # Check that test_mlp.bin was generated
         model_bin_path = os.path.join(output_dir, "test_mlp.bin")
         self.assertTrue(os.path.exists(model_bin_path))
+
+    def test_convert_mixed_w32a32_emits_native_fp_operator(self):
+        """W32A32 layers must remain native FP in generated C."""
+        model = MLP(in_features=32, config={"Layers": [16, 10]})
+        model.set_qscheme([[32, 4], [32, 8]])
+        codegen = MiCoCodeGen(model.eval())
+        codegen.forward(torch.randn(1, 32))
+
+        output_dir = os.path.join(self.temp_dir, "mixed_output")
+        os.makedirs(output_dir, exist_ok=True)
+        codegen.convert(output_dir, "mixed_model", verbose=False, mem_pool=False)
+
+        with open(os.path.join(output_dir, "mixed_model.h")) as header:
+            generated = header.read()
+        self.assertIn("MiCo_linear_f32", generated)
+        self.assertIn("MiCo_bitlinear_f32", generated)
 
     def test_convert_with_mem_pool(self):
         """Test that convert works with memory pooling enabled."""
