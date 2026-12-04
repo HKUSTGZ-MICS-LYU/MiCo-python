@@ -203,3 +203,139 @@ def near_constr_sample(n_samples: int, qtypes: list, dims: int,
             break
 
     return pop
+
+
+def _validate_choice_space(choices_by_dim):
+    choices = [list(values) for values in choices_by_dim]
+    if not choices or any(len(values) == 0 for values in choices):
+        raise ValueError("choices_by_dim must contain at least one non-empty dimension")
+    return choices
+
+
+def random_sample_mixed(n_samples: int, choices_by_dim):
+    """Sample a vector where each dimension can have its own choices."""
+    choices = _validate_choice_space(choices_by_dim)
+    return [
+        [random.choice(values) for values in choices]
+        for _ in range(max(0, int(n_samples)))
+    ]
+
+
+def random_sample_min_max_mixed(n_samples: int, choices_by_dim):
+    """Sample mixed spaces and include low/high endpoint configurations."""
+    choices = _validate_choice_space(choices_by_dim)
+    count = max(0, int(n_samples))
+    if count == 0:
+        return []
+    high = [max(values) for values in choices]
+    low = [min(values) for values in choices]
+    samples = [high]
+    if count > 1:
+        samples.append(low)
+    while len(samples) < count:
+        candidate = [random.choice(values) for values in choices]
+        if candidate not in samples:
+            samples.append(candidate)
+    return samples
+
+
+def grid_sample_mixed(n_samples: int, choices_by_dim):
+    """Build an orthogonal endpoint/one-dimension-at-a-time population."""
+    choices = _validate_choice_space(choices_by_dim)
+    count = max(0, int(n_samples))
+    if count == 0:
+        return []
+    high = [max(values) for values in choices]
+    low = [min(values) for values in choices]
+    samples = [high]
+    if count > 1:
+        samples.append(low)
+    dim_order = list(range(len(choices)))
+    random.shuffle(dim_order)
+    cursor = 0
+    while len(samples) < count:
+        dim = dim_order[cursor % len(dim_order)]
+        cursor += 1
+        alternatives = [value for value in choices[dim] if value != high[dim]]
+        if not alternatives:
+            alternatives = choices[dim]
+        candidate = list(high)
+        candidate[dim] = alternatives[(cursor - 1) % len(alternatives)]
+        if candidate not in samples:
+            samples.append(candidate)
+        elif cursor > count * len(choices) * 4:
+            candidate = [random.choice(values) for values in choices]
+            if candidate not in samples:
+                samples.append(candidate)
+    return samples
+
+
+def near_constr_sample_mixed(
+    n_samples: int,
+    choices_by_dim,
+    constr_func=None,
+    constr_value=None,
+    roi=0.2,
+    initial_pop=None,
+    pbar=False,
+):
+    """Genetically sample arbitrary mixed precision/pruning dimensions near a constraint."""
+    choices = _validate_choice_space(choices_by_dim)
+    count = max(0, int(n_samples))
+    if count == 0:
+        return []
+    if constr_func is None:
+        return random_sample_mixed(count, choices)
+    if constr_value is None:
+        raise ValueError("constr_value is required for constrained sampling")
+
+    def distance(sample, lower, upper):
+        value = constr_func(sample)
+        if value > upper:
+            return 1e6 + value - upper
+        if value >= lower:
+            return 0.0
+        return lower - value
+
+    high = [max(values) for values in choices]
+    max_value = constr_func(high)
+    if max_value <= 0:
+        return random_sample_mixed(count, choices)
+    cur_ratio = constr_value / max_value
+    if cur_ratio <= roi:
+        raise ValueError(f"ROI is too large: current ratio={cur_ratio}, ROI={roi}")
+    roi_lb = (cur_ratio - roi) * max_value
+    roi_ub = constr_value
+
+    pop = [high]
+    low = [min(values) for values in choices]
+    if low not in pop:
+        pop.append(low)
+    if initial_pop is not None:
+        for sample in initial_pop:
+            sample = list(sample)
+            if len(sample) == len(choices) and sample not in pop:
+                pop.append(sample)
+    scores = [distance(sample, roi_lb, roi_ub) for sample in pop]
+    max_attempts = max(100, count * 100)
+    attempts = 0
+    while len(pop) < max(count * 2, count + 1) and attempts < max_attempts:
+        attempts += 1
+        if len(pop) >= 2:
+            left, right = random.sample(pop, 2)
+        else:
+            left = right = pop[0]
+        candidate = [
+            right[index] if random.random() < 0.25 else left[index]
+            for index in range(len(choices))
+        ]
+        for index, values in enumerate(choices):
+            if random.random() < 0.1:
+                candidate[index] = random.choice(values)
+        if candidate in pop:
+            continue
+        pop.append(candidate)
+        scores.append(distance(candidate, roi_lb, roi_ub))
+
+    ranked = sorted(zip(scores, pop), key=lambda item: item[0])
+    return [sample for _, sample in ranked[:count]]

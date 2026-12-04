@@ -168,6 +168,7 @@ Here are the main components/modules of MiCo.
 + [Memory Optimization](doc/MEMORY_OPTIMIZATION.md)
 + [MiCo Searcher Algorithm](doc/MICO_SEARCHER_ALGORITHM.md)
 + [LLM Evaluation Methods](doc/LLM_EVALUATION.md)
++ [MiCoPruning](doc/MICOPRUNING.md)
 
 ## Publication
 
