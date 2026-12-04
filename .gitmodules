@@ -8,5 +8,8 @@
 	path = project
 	url = git@github.com:HKUSTGZ-MICS-LYU/MiCo-SW.git
 [submodule "MiCoTile"]
-	path = MiCoTile
+	path = ext/MiCoTile
 	url = git@github.com:HKUSTGZ-MICS-LYU/MiCoTile.git
+[submodule "ext/MiCoGGUF"]
+	path = ext/MiCoGGUF
+	url = git@github.com:HKUSTGZ-MICS-LYU/MiCoGGUF.git
