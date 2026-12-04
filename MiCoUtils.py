@@ -183,10 +183,19 @@ def replace_quantize_layers(model: nn.Module,
                             group_size = 1,
                             use_norm = False,
                             use_bias = False,
-                            device=None):
+                            device=None,
+                            cq = False,
+                            codebook_bits = None):
+    """Swap quantisable layers for MiCo quantized layers.
+
+    ``codebook_bits`` selects Cactus-Quants weight quantisation when ``cq`` is
+    set.  It is either a single codebook width or a per-layer sequence consumed
+    in the same order as ``weight_types_list``.
+    """
     
     wlist = copy.deepcopy(weight_types_list)
     alist = copy.deepcopy(act_types_list)
+    blist = list(codebook_bits) if isinstance(codebook_bits, (list, tuple)) else codebook_bits
 
     __replace_layer(model,
                     wlist, 
@@ -195,7 +204,9 @@ def replace_quantize_layers(model: nn.Module,
                     group_size,
                     use_norm,
                     use_bias,
-                    device)
+                    device,
+                    cq = cq,
+                    codebook_bits = blist)
     
     return
 
@@ -486,12 +497,15 @@ def __replace_layer(model: nn.Module,
             group_size = 1,
             use_norm = False,
             use_bias = False,
-            device=None):
+            device=None,
+            cq = False,
+            codebook_bits = None):
     
     for name, module in model.named_children():
         if isinstance(module, nn.Linear):
             weight_type = weight_types_list.pop(0)
             act_type = act_types_list.pop(0)
+            bits = codebook_bits.pop(0) if isinstance(codebook_bits, list) else codebook_bits
             if _is_fp_precision(weight_type, act_type):
                 if isinstance(module, BitLinear):
                     setattr(model, name, _restore_fp_layer(module))
@@ -506,7 +520,7 @@ def __replace_layer(model: nn.Module,
                 BitLinear(module.in_features, module.out_features, bias=has_bias,
                           qtype = weight_type, act_q = act_type, group_size=group_size,
                           qat = quant_aware, use_norm=use_norm,
-                          device=device)
+                          device=device, cq=cq, codebook_bits=bits)
             )
             getattr(model, name).weight = weights
             getattr(model, name).bias = bias
@@ -514,6 +528,8 @@ def __replace_layer(model: nn.Module,
         elif isinstance(module, nn.Conv2d):
             weight_type = weight_types_list.pop(0)
             act_type = act_types_list.pop(0)
+            if isinstance(codebook_bits, list):
+                codebook_bits.pop(0)
             if _is_fp_precision(weight_type, act_type):
                 if isinstance(module, BitConv2d):
                     setattr(model, name, _restore_fp_layer(module))
@@ -537,6 +553,8 @@ def __replace_layer(model: nn.Module,
         elif isinstance(module, nn.Conv1d):
             weight_type = weight_types_list.pop(0)
             act_type = act_types_list.pop(0)
+            if isinstance(codebook_bits, list):
+                codebook_bits.pop(0)
             if _is_fp_precision(weight_type, act_type):
                 if isinstance(module, BitConv1d):
                     setattr(model, name, _restore_fp_layer(module))
@@ -560,7 +578,8 @@ def __replace_layer(model: nn.Module,
         else:
             __replace_layer(module, weight_types_list, act_types_list, 
                                     quant_aware=quant_aware, device=device, group_size=group_size,
-                                    use_norm=use_norm, use_bias=use_bias)
+                                    use_norm=use_norm, use_bias=use_bias,
+                                    cq=cq, codebook_bits=codebook_bits)
     return
 
 def set_to_qforward(model: nn.Module):

@@ -25,6 +25,15 @@ from models.ParameterGolfGPT import (
 from models.BERT import MiCoBERT, BertArgs, TinyBERTLocal, MicroBERTLocal, BertNAS
 from models.ViT import ViT, TinyViT1M
 from models.CCT import CCT, cct_2, cct_7
+from models.Needle import (
+    SimpleAttentionNetwork,
+    Needle,
+    NeedleConfig,
+    NeedleTiny,
+    Needle3L20,
+    Needle3L2,
+    load_needle_archive,
+)
 
 # HuggingFace pretrained models for edge deployment
 from models.HuggingFaceModel import (

@@ -236,7 +236,15 @@ class HadamardTransform(nn.Module):
 
 class BitQLayer:
     def __init__(self, qtype=DEFAULT_W_Q, act_q=DEFAULT_ACT_Q, qat=False, 
-                 use_norm=False, hadamard=False, group_size=1):
+                 use_norm=False, hadamard=False, group_size=1,
+                 cq=False, codebook_bits=None):
+        """Base quantized layer.
+
+        ``cq`` selects Cactus-Quants weight quantisation (the Needle 3 scheme):
+        the weight is rotated, grouped into ``group_size`` blocks and snapped to
+        a ``codebook_bits``-bit Lloyd-Max codebook.  ``cq=False`` (the default)
+        leaves every existing code path untouched.
+        """
         super().__init__()
         self.qtype = qtype
         self.act_q = act_q
@@ -244,6 +252,8 @@ class BitQLayer:
         self.use_norm = use_norm
         self.haramard = hadamard
         self.group_size = group_size
+        self.cq = cq
+        self.codebook_bits = codebook_bits
         
         self.qforward = False
         self.qw = None
@@ -265,6 +275,13 @@ class BitQLayer:
         return self.weight.numel()
     
     def _weight_quant_impl(self, w):
+        if self.cq:
+            # Cactus Quants: the reference Needle 3 weight scheme.  The result is
+            # already dequantised, so the scale is a unit multiplier.
+            from MiCoCQ import cq_fake_quant
+            q = cq_fake_quant(w, self.codebook_bits, group=self.group_size)
+            scale = torch.ones(1, dtype=q.dtype, device=q.device)
+            return q, scale
         if self.group_size > 1:
             return weight_quantnb_group(w, self.qtype, dim=1, group_size=self.group_size)
         else:
@@ -307,10 +324,13 @@ class BitLinear(nn.Linear, BitQLayer):
                  hadamard = False,
                  group_size = 1,
                  qtype = DEFAULT_W_Q,
-                 act_q = DEFAULT_ACT_Q) -> None:
+                 act_q = DEFAULT_ACT_Q,
+                 cq = False,
+                 codebook_bits = None) -> None:
         
         nn.Linear.__init__(self, in_features, out_features, bias, device, dtype)
-        BitQLayer.__init__(self, qtype, act_q, qat, use_norm, hadamard, group_size)
+        BitQLayer.__init__(self, qtype, act_q, qat, use_norm, hadamard, group_size,
+                           cq=cq, codebook_bits=codebook_bits)
 
         self.in_w = in_features
         self.in_h = 1

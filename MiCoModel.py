@@ -111,13 +111,15 @@ class MiCoModel(nn.Module):
     def n_attn_layers(self):
         return len(self.get_attn_qlayers())
 
-    def set_qscheme(self, qscheme, qat=False, device=None, group_size = 1, use_bias = True, use_norm = False):
+    def set_qscheme(self, qscheme, qat=False, device=None, group_size = 1, use_bias = True, use_norm = False,
+                    cq=False, codebook_bits=None):
         if device is None:
             device = self.current_device()
         self.to(device)
         replace_quantize_layers(self, qscheme[0], qscheme[1], 
                                 quant_aware=qat, group_size=group_size,
-                                device=device, use_bias=use_bias, use_norm=use_norm)
+                                device=device, use_bias=use_bias, use_norm=use_norm,
+                                cq=cq, codebook_bits=codebook_bits)
         if not qat:
             set_to_qforward(self)
         return
