@@ -1,0 +1,3 @@
+# Optional official engine environment, separate from MiCo's Transformers stack.
+cactus-compute==4.4.0
+numpy>=1.24

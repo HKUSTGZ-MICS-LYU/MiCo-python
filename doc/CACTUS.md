@@ -1,0 +1,120 @@
+# MiCo × Cactus 4：本地使用与首轮实验
+
+从 MiCo-python 根目录运行。**已有 `mico_env` 可以直接做归档检查、PyTorch 推理、CQ 搜索和 C 测试**。官方评分另用一个 Python 环境，避免覆盖 MiCo 使用的 Transformers / `huggingface_hub` 版本。本文记录已实现的部分，[接入计划](CACTUS_INTEGRATION_PLAN.md) 还列出了后续目标。
+
+| 模型 | 官方离线引擎 | MiCo 原生能力 |
+| --- | --- | --- |
+| Needle 3 | 工具提议、结构化提取、文本嵌入 | NumPy 参考、PyTorch、深度切片、CQ 导出与搜索、host C token 推理 |
+| Whistle | 语音转写、词时间戳、音频嵌入 | 只读识别与检查归档；未移植语音编码器和解码器 |
+| Mirage | 结构描述、字段提取 | 只读识别与检查归档；未移植视觉编码器、OCR 和分割头 |
+
+## 1. 准备一次，离线复用
+
+当前官方后端固定 **Linux x86-64 / glibc**。在独立环境中安装 [SDK 4.4.0](https://github.com/cactus-compute/cactus/tree/6712734e596a82a10ce8ad83624bbae5b4966308)，不用 JAX。已准备好该环境和缓存时可直接从 `SDK=...` 和 `verify` 开始。
+
+```sh
+conda activate mico_env
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
+python -m venv data/cactus/venv
+SDK=data/cactus/venv/bin/python
+"$SDK" -m pip install -r requirements-cactus.txt
+python -m mico_cactus fetch all
+export HF_HUB_OFFLINE=1 CACTUS_TELEMETRY=0
+python -m mico_cactus verify all
+python -m mico_cactus inspect data/needle/needle3.cact
+python -m mico_cactus inspect data/cactus/whistle.cact
+python -m mico_cactus inspect data/cactus/mirage.cact
+```
+
+只有 `fetch` 联网。也可只取 `needle3`、`whistle`、`mirage` 或 `engine`。`--cache DIR` 放在子命令**之前**，自定义目录内放三份 `.cact` 和 `libcactus.so`。默认 Needle 路径与原生测试和 C 项目共用。未校验的下载不进入缓存；若已有文件损坏，先另存排查，工具不会静默覆盖。不要提交权重、SDK、ELF 或生成的测试数据。
+
+[资源清单](../mico_cactus/artifacts.py) 固定模型 revision、长度和 SHA-256；引擎按 [4.2.2 manifest](https://huggingface.co/Cactus-Compute/cactus/blob/7a7cdaecce37d83bea9060a1b8be81daba02c00c/releases/4.2.2/manifest.json) 校验 wheel，再校验解出的动态库。[上游下载器](https://github.com/cactus-compute/cactus/blob/6712734e596a82a10ce8ad83624bbae5b4966308/cactus/agent/fetch.py) 是版本依据。上游代码、引擎与基座权重标为 Apache-2.0，再分发时分别核对许可证和声明。`inspect` 是结构检查，不是来源认证；自定义归档必须来自可信来源。
+
+## 2. 三模态 API 与示例
+
+请求可用 `--json`、`--input request.json` 或标准输入；输出为 JSON。每次 CLI 调用独立进程，官方引擎在进程内共享状态。`complete` **只返回提议，不执行工具**。`elapsed_ms` 含首次导入与加载，并非纯内核延迟。
+
+```sh
+"$SDK" -m mico_cactus run needle3 complete --json '{"text":"Turn on the kitchen lights.","tools":[{"name":"set_lights","description":"Set lights in a room.","parameters":{"type":"object","properties":{"room":{"type":"string"},"on":{"type":"boolean"}},"required":["room","on"]}}]}'
+"$SDK" -m mico_cactus run whistle transcribe --json '{"audio":"clip.wav","options":{"language":"en","word_timestamps":true}}'
+"$SDK" -m mico_cactus run mirage extract --json '{"image":"photo.png","schema":{"color":{"enum":["red","green","blue"]}}}'
+"$SDK" -m mico_cactus smart-home
+```
+
+另有 `needle3 extract`（`text` 与命名工具 `schema`）、`needle3 embed`（`text`）、`whistle embed`（`audio`，按 512 维/帧返回扁平数组）、`mirage describe`（`image`）。推荐单声道 16 kHz WAV；图像使用本地文件。`run` 和 `smart-home` 可用 `--archive PATH --sha256 DIGEST` 载入自己导出的归档；校验家族、物理布局和 RAW 分词表后才传给引擎。SHA 不能让不可信的输入变安全。详见[上游 API](https://cactuscompute.com/blog/needle-python-docs)。
+
+不需私有样本的端到端验收（另需带 `flite` 的 FFmpeg 和 Pillow）：
+
+```sh
+python examples/cactus_smoke.py --sdk-python "$SDK"
+```
+
+该命令会复跑官方 `smart_home` 的 32 个输入，合成 5 段英语和 1 段静音，再绘制 6 张几何图。示例将第一段转写和限定颜色选项组成开灯请求，校验提议为 `set_lights(room="kitchen", on=true, color="red")`。这验证接口与数据流，不是 ASR 或视觉基准。未提供资源时直接报错，不会以跳过冒充通过。
+
+## 3. 原生 Needle 3
+
+```sh
+python -m mico_cactus needle --tokens 2,10,20,30,40 --max-new 5
+python -m mico_cactus slice --depth 8 --out output/needle8.cact
+python -m mico_cactus needle --archive output/needle8.cact
+python MiCoNeedleGen.py --archive data/needle/needle3.cact --bits from-archive --out output/roundtrip.cact
+cmp data/needle/needle3.cact output/roundtrip.cact
+```
+
+```python
+import torch
+from MiCoCact import CactArchive
+from models.Needle import SimpleAttentionNetwork
+from mico_cactus.policy import NeedlePolicy
+
+archive = CactArchive('data/needle/needle3.cact')
+policy = NeedlePolicy(archive)
+assert policy.size(policy.source) == archive.size
+model = SimpleAttentionNetwork.from_archive(archive, device='cpu').eval()
+with torch.inference_mode():
+    logits = model(torch.tensor([[2, 10, 20, 30, 40]]), quant=True, kv_quant=True)
+print(logits[0, -1].argmax().item())  # 455
+```
+
+`quant=True` 是 A8；`kv_quant=True` 单独打开逐头 KV8。PyTorch 重新计算完整前缀，不能用它代表有限 KV 缓存的峰值或跨窗口行为。CQ 码本与 MiCo 的均匀 INT 量化不同，不要对 CQ 权重直接套用 `set_qscheme`。`CactIndex` 只读目录；只有 `CactArchive` 支持原生文本映射。无置信度头的文本包可在 Python 中加载，调用置信度接口会明确报错。
+
+## 4. 用真实任务搜索，而不是用位宽当分数
+
+```sh
+mkdir -p output/json
+python -m mico_cactus search --depth 8 --budget-bytes 16777216 \
+  --sdk-python "$SDK" --seed 1 --inits 3 --iterations 5 \
+  --out output/needle8-search.cact > output/json/needle8-search.json
+```
+
+固定深度后，`NeedlePolicy` 将控制项映射到物理 CQ 张量；总字节包括目录、填充、FP16 范数和分词表。MiCoSearcher 在可行候选池中用 RF/UCB 选点。每次从同一份切片导出，逐项核对实际位宽，再让新进程里的官方引擎加载并评分。最终在含初始点的全部已测方案中选最高分，同分选小文件，重新导出比对 SHA 后才评测留出集。`slice` 和 `search` 不覆盖已有输出。报告保存候选向量、误差样本 ID、文件哈希和结果。
+
+**口径**：对 `cactus.environments.smart_home.TEST_CASES` 的原始 `function_calls` 严格匹配顺序、工具名和参数，未套用官方示例的排序、大小写归一化或校验后过滤。截断一律记错，包括预期拒答的情况。索引从 0 起，`i % 4 == 3` 的 8 条留出，其余 24 条用于选点。每个深度单独搜索，不用留出集选择深度。此处是**发布版 CQ 权重的重编码**，不能以 CQ2 转 CQ4 代替主权重重新量化。
+
+### 2026-12-28 首轮记录（Linux x86-64，seed=1）
+
+| 预算 | 层数 | 实测候选 | 该深度胜出文件 / B | 校准匹配 | 留出匹配 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16 MiB | 4 | 8 | 9,762,644 | 12/24 | 3/8 |
+| 16 MiB | 8 | 8 | 14,427,028 | 18/24 | 5/8 |
+| 32 MiB | 16 | 8 | 32,239,188 | 20/24 | 7/8 |
+| 32 MiB | 20 | 2 | 33,376,212 | 19/24 | 8/8 |
+
+完整发布包 35,335,380 B，严格匹配 **27/32**，其中 4 条标记为关键的样本未通过。16 层混合方案将切片后的 `block01/02/07`、`engram0` 设为 CQ4，其余 CQ2；8、20 层胜出方案均为 CQ2。20 层在 32 MiB 下只有两个可行配置，直接比较初始点即可。4 层在留出集上发生两次截断。样本很少，不能据此宣称模型精度提升，尤其不能据此自动执行真实设备操作。
+
+## 5. Host C 与回归
+
+```sh
+python -m pytest -q tests/test_needle_*.py tests/test_cactus_*.py
+python examples/needle_gen_cq_golden.py
+python examples/needle_make_fixture.py
+python examples/needle_make_fixture.py --windowed
+make -C project -j4 TARGET=host MAIN=tests/cq_matmul_test BUILD=build/cq OPT=ref run-host
+make -C project -j4 TARGET=host MAIN=tests/needle_forward_test BUILD=build/tiny run-host
+make -C project -j4 TARGET=host MAIN=needle BUILD=build/needle NEEDLE_CACT="$PWD/data/needle/needle3.cact" needle.elf
+./project/needle.elf --tokens 2,10,20,30,40 --max-new 5
+```
+
+默认 ROW 路径输出 `455 8110 624 1770 511`。改 `NEEDLE_CACT` 可以嵌入搜索产物；本轮四份产物的上述 5 个 token 均分别与对应 PyTorch 模型一致。覆盖范围是带置信度头的 CQ2/CQ4 文本归档，C 端跳过探针计算，未实现官方工具语法约束。`-DNEEDLE_CQ_MICO` 使用旋转后分组 A8，发布模型第 3 个 token 会分叉，不是等价优化。完整 KV8 正例、KV-off 负例和交叉窗口测试见 [MiCo-SW 复现说明](../project/NEEDLE.md)。未验证 RVV/Spike、板端性能、训练或 LoRA。
+
+父仓库和两个嵌套子仓库分别保存代码；异机使用前须先让对应的 MiCo-Lib、MiCo-SW 提交可访问，再发布父仓库指针。不要在有未保存实验的工作树里强制更新子模块。

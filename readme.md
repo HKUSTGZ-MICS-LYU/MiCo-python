@@ -168,6 +168,7 @@ Here are the main components/modules of MiCo.
 + [Memory Optimization](doc/MEMORY_OPTIMIZATION.md)
 + [MiCo Searcher Algorithm](doc/MICO_SEARCHER_ALGORITHM.md)
 + [LLM Evaluation Methods](doc/LLM_EVALUATION.md)
++ [Cactus 4: Needle 3 search and host deployment, Whistle ASR and Mirage vision](doc/CACTUS.md)
 
 ## Publication
 
