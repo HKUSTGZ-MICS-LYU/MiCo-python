@@ -1,0 +1,73 @@
+# MiCo on VexiiRiscv RTL
+
+`run.sh` runs a bare-metal ELF on Verilator using the hardware project's
+`ParamMiCo`, `MiCoMultiCyclePlugin` (32-bit SIMD) and `TestOptions`. It is not
+Spike or the BitNet CFU. The core is RV32IMAFC with Zicsr, Zifencei, counters,
+I/D L1 and BTB. Main RAM is `0x80000000..0x83ffffff` (64 MiB); the simulator
+console is at `0x10000000`. RVLS checking is disabled for the custom ISA.
+
+## Dependencies
+
+Linux, Bash, `flock`, GNU make, C++, Verilator, a JDK with JNI headers, and
+an **already built** compatible VexiiMico checkout. Tested with JDK 11,
+Verilator 5.035 devel, Scala 2.12.18, VexiiMico
+`e1602d7712ac6962deefbbdeca9feb18469bc437`, and cached SpinalHDL dev classes
+reporting `72624decebcfb88543ec7f4dfb292cccd946669a`. The older hardware gitlink
+`d2c429b3` does **not** provide `ParamMiCo`. Use a separate compatible checkout;
+do not silently switch a shared submodule. A fresh SpinalHDL build may differ
+from those cached classes.
+
+To prepare dependencies in a **writable** hardware checkout, initialize its
+SpinalHDL and RVLS sources and use its sbt build. Skip this step if built:
+
+```bash
+export VEXII_DIR=/path/to/VexiiMico
+export JAVA_HOME=/path/to/jdk
+export PATH="$JAVA_HOME/bin:$PATH"
+(cd "$VEXII_DIR" && git submodule update --init --recursive ext/SpinalHDL ext/rvls &&
+  sbt compile 'export Runtime / fullClasspath')
+```
+
+The launcher only reads `VEXII_DIR/target/streams/runtime/fullClasspath/_global/streams/export`
+and the classes/JARs it references. Alternatively, set `VEXII_CLASSPATH` to a
+colon-separated list of absolute paths including Scala compiler, IDSL plugin JAR,
+SpinalHDL, RVLS bindings and VexiiMico classes. No third-party source, build
+artifacts or caches are bundled here. Use a new `RTL_WORK` after rebuilding
+hardware in place. Runs sharing a work directory are serialized by `flock`.
+
+## Run
+
+From the MiCo-python root, set `DRIVER` to this directory. Use an isolated
+writable work directory without spaces outside the hardware checkout:
+
+```bash
+DRIVER=deploy/vexii/rtl
+export RTL_WORK="$PWD/output/vexii-rtl"
+bash "$DRIVER/run.sh" /absolute/path/to/model.elf
+```
+
+For a standalone smoke test, use a `riscv64-unknown-elf-gcc` toolchain with
+RV32 `ilp32f` multilib (tested: GCC 15.1). The build stays outside `project/`:
+
+```bash
+mkdir -p "$RTL_WORK/smoke"
+cp "$DRIVER/smoke.c" "$RTL_WORK/smoke/"
+make -j4 -C "$RTL_WORK/smoke" -f "$PWD/project/Makefile" \
+  MICO_DIR="$PWD/project/MiCo-Lib" MAIN=smoke BUILD=objects TARGET=vexii \
+  OPT=simd MARCH=rv32imafc_zifencei LARGE_RAM=1 EXTRA_CFLAGS=-DUSE_GP compile
+bash "$DRIVER/run.sh" "$RTL_WORK/smoke/smoke.elf"
+```
+
+Expect `MICO dot8x8=74 dot8x4=74 scaled=37`,
+`MICO_COMMITS=4 DOTP8x8=2 DOTP8x4=2`, then `CACTUS_RTL_PASS`.
+`MICO_COMMITS` counts actual MiCo instructions at the RTL commit port, not
+opcodes present in the binary. The IPC row covers startup and console I/O too.
+
+Target ELFs must be little-endian RV32, single-float ABI, entry `0x80000000`,
+with in-place load segments and unstripped `pass` and `fail` symbols. The 64 MiB
+linker template reserves 32 MiB of stack by default. GCC 15 enables Zicsr via F;
+keep the startup's `gp` initialization enabled for relaxed small-data accesses.
+Returning from `main` enters `pass` even for a nonzero return value in the stock
+startup. Use `exit(1)` on mismatch and check application output as well as the
+exit status. `SIM_UNITS` is a failure timeout (default 20 billion simulation
+units, 10 per clock cycle); it is not a wall-clock limit.

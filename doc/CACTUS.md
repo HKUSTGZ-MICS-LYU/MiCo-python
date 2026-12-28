@@ -4,9 +4,11 @@
 
 | 模型 | 官方离线引擎 | MiCo 原生能力 |
 | --- | --- | --- |
-| Needle 3 | 工具提议、结构化提取、文本嵌入 | NumPy 参考、PyTorch、深度切片、CQ 导出与搜索、host C token 推理 |
-| Whistle | 语音转写、词时间戳、音频嵌入 | 原生 PyTorch 音频前端、编码器、交叉注意力、贪心转写、CQ 搜索与导出 |
-| Mirage | 结构描述、字段提取 | 原生 PyTorch 视觉主干、检测/文字框、实例掩码、CTC OCR、带区域引用的紧凑描述、CQ 搜索与导出 |
+| Needle 3 | 工具提议、结构化提取、文本嵌入 | NumPy 参考、PyTorch、深度切片、CQ 导出与搜索、C token 推理 |
+| Whistle | 语音转写、词时间戳、音频嵌入 | PyTorch / C 音频前端、编码器、交叉注意力、贪心转写、CQ 搜索与导出 |
+| Mirage | 结构描述、字段提取 | PyTorch / C 视觉主干、检测/文字框、带区域引用的紧凑描述、CQ 搜索与导出；实例掩码和 CTC OCR 仅 PyTorch |
+
+**裸机部署**：见 [VexiiRiscv MiCo：准备输入、链接、内存检查、指令级和 RTL 验证](CACTUS_VEXII.md)。三族共用一个 C 入口，每个 ELF 嵌入一个模型和一份输入。硬件要求是带 FPU、MiCo SIMD 的 RV32 核和足够的 RAM，不是默认小内存或 BitNet CFU 配置。
 
 **没有任务标签？** 见 [三模态无标签 MPQ 搜索](CACTUS_MPQ.md)：用主权重生成 CQ2/CQ4 候选，按教师 token KL 或音频/图像特征余弦距离搜索，不依赖官方 SDK。其他 MiCo 模型可直接使用 [通用 MiCoEval 目标](MPQ_DISTILL.md)。下文第 4 节保留有标签的 `smart_home` 基线。
 
@@ -170,6 +172,6 @@ make -C project -j4 TARGET=host MAIN=needle BUILD=build/needle NEEDLE_CACT="$PWD
 ./project/needle.elf --tokens 2,10,20,30,40 --max-new 5
 ```
 
-默认 ROW 路径输出 `455 8110 624 1770 511`。改 `NEEDLE_CACT` 可以嵌入搜索产物；本轮四份产物的上述 5 个 token 均分别与对应 PyTorch 模型一致。覆盖范围是带置信度头的 CQ2/CQ4 文本归档，C 端跳过探针计算，未实现官方工具语法约束。`-DNEEDLE_CQ_MICO` 使用旋转后分组 A8，发布模型第 3 个 token 会分叉，不是等价优化。完整 KV8 正例、KV-off 负例和交叉窗口测试见 [MiCo-SW 复现说明](../project/NEEDLE.md)。未验证 RVV/Spike、板端性能、训练或 LoRA。
+默认 ROW 路径输出 `455 8110 624 1770 511`。改 `NEEDLE_CACT` 可以嵌入搜索产物；本轮四份产物的上述 5 个 token 均分别与对应 PyTorch 模型一致。覆盖范围是带置信度头的 CQ2/CQ4 文本归档，C 端跳过探针计算，未实现官方工具语法约束。`-DNEEDLE_CQ_MICO` 使用旋转后分组 A8，发布模型第 3 个 token 会分叉，不是等价优化。完整 KV8 正例、KV-off 负例和交叉窗口测试见 [MiCo-SW 复现说明](../project/NEEDLE.md)。扩展 Spike 的 RV32 功能验证见上方裸机部署说明，未验证 RVV、板端性能、训练或 LoRA。
 
 父仓库和两个嵌套子仓库分别保存代码；异机使用前须先让对应的 MiCo-Lib、MiCo-SW 提交可访问，再发布父仓库指针。不要在有未保存实验的工作树里强制更新子模块。

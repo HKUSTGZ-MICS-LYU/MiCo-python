@@ -171,6 +171,7 @@ Here are the main components/modules of MiCo.
 + [LLM Evaluation Methods](doc/LLM_EVALUATION.md)
 + [Label-free PTQ with MiCoEval and MiCoSearcher](doc/MPQ_DISTILL.md)
 + [Cactus 4: native Needle 3, Whistle ASR and Mirage vision](doc/CACTUS.md) · [Mixed CQ2/CQ4 search](doc/CACTUS_MPQ.md)
++ [Cactus on VexiiRiscv MiCo: RV32F ELFs, memory checks, Spike and RTL](doc/CACTUS_VEXII.md)
 
 ## Publication
 

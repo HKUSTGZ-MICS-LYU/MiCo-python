@@ -110,4 +110,6 @@ Whistle 的另测任务为转写与合成句子逐字匹配，不是自然语音
   --sha256 "$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["sha256"])' "$D/mirage.json")"
 ```
 
-**数值边界。** 用相同发布位宽从主权重重导出，完整 Needle 与发布文件相差 17 个字节，Whistle 相差 2 个字节，均涉及 Engram 表；这和从已量化归档做逐字节往返是两件事。按 [host C 命令](CACTUS.md#5-host-c-与回归) 替换 `NEEDLE_CACT`，`TARGET=host MAIN=needle BUILD=build/needle-v2`、默认 ROW、输入 `2,10,20,30,40`：两份工具回答候选与 8 层前缀候选的前 5 个生成 token 均与 PyTorch 一致。16 层前缀候选首 token 同为 5031，第二个 C 选 8092、PyTorch 和 NumPy 选 304；相同前缀下 C 与 PyTorch logits 余弦 0.999943，排名仍有分叉。没有把它当成部署等价证明。Whistle 尚未移植到 C，未测硬件或真实语音集。
+**数值边界。** 用相同发布位宽从主权重重导出，完整 Needle 与发布文件相差 17 个字节，Whistle 相差 2 个字节，均涉及 Engram 表；这和从已量化归档做逐字节往返是两件事。早期 ROW 实现把 A8 尺度移到浮点点积后，导致 16 层输入 KL 候选在 `2,10,20,30,40` 的第二个生成位置选了 8092 而非 304。按 Python 的逐元素反量化顺序修复后，主机 C、扩展 Spike 和 PyTorch 均输出 `5031 304 8093 8127 287`。这不是所有输入逐值相等的证明。
+
+三族搜索导出的 `.cact` 均可直接交给[裸机部署入口](CACTUS_VEXII.md)。`--budget-bytes` 约束文件，不含程序、输入、浮点工作区、缓存和栈；请对每个最终 ELF 再做 `inspect`，不要把文件恰好不超过 RAM 当成部署成功。
