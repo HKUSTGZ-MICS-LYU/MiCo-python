@@ -11,7 +11,7 @@ loader consumes, so the two directions cannot drift apart.
 
 Two properties are deliberate and load-bearing:
 
-* **The CQ encoder preserves decoded group norms.** A
+* **The default CQ encoder preserves decoded group norms.** A
   Cactus-Quants group stores ``(indices, norm)`` and reconstructs
   ``(codebook[idx] * norm) @ H``.  Re-running plain ``cq_split`` on that
   reconstruction recovers every index but recomputes
@@ -20,7 +20,9 @@ Two properties are deliberate and load-bearing:
   recomputed norm therefore changes the group norms and makes a container round
   trip lossy.  Projecting the recovered rotation back onto the selected
   centroids recovers the stored norm exactly, so ``export -> from_archive ->
-  export`` is a bit-exact fixed point at every width.
+  export`` is a bit-exact fixed point at every width. For original floating
+  weights, ``cq_mode="master"`` instead stores the original group L2 norm,
+  as in the upstream checkpoint exporter.
 * **Every position must be accounted for.**  A ``.cact`` directory is positional
   and nameless, so a dropped tensor is invisible.  Export therefore asserts that
   the emitted name sequence equals :func:`MiCoCact.tensor_names` and that every
@@ -62,6 +64,7 @@ from MiCoCact import (
     CactArchive,
     CactConfig,
     CactTensor,
+    cq_tensor,
     fp16_tensor,
     fp32_tensor,
     tensor_names,
@@ -485,8 +488,10 @@ def _placement_nbytes(p: _Placement, shape: Sequence[int]) -> int:
     raise ValueError(f"no size formula for dtype {p.entry.dtype!r}")
 
 
-def _emit_tensor(p: _Placement, arr: np.ndarray) -> CactTensor:
+def _emit_tensor(p: _Placement, arr: np.ndarray, cq_mode: str) -> CactTensor:
     if p.entry.dtype == "cq":
+        if cq_mode == "master":
+            return cq_tensor(p.name, np.ascontiguousarray(arr), p.width, CQ_GROUP_SIZE)
         return cq_tensor_inverse(p.name, arr, p.width, CQ_GROUP_SIZE)
     if p.entry.dtype == "fp16":
         return fp16_tensor(p.name, arr)
@@ -583,7 +588,7 @@ def _assert_all_placed(model, placements) -> None:
 
 
 def export_cact(model, path: str, *, bits=None, per_tensor_bits=None, tokenizer=None,
-                codebooks=None, depth=None, source_archive=None) -> dict:
+                codebooks=None, depth=None, source_archive=None, cq_mode="inverse") -> dict:
     """Write ``model`` to a ``.cact`` archive.
 
     Parameters
@@ -609,10 +614,16 @@ def export_cact(model, path: str, *, bits=None, per_tensor_bits=None, tokenizer=
     source_archive:
         A ``.cact`` path (or :class:`MiCoCact.CactArchive`) used for the tokenizer
         and codebooks when those are not given explicitly.
+    cq_mode:
+        ``"inverse"`` preserves decoded CQ norms for archive round trips.
+        ``"master"`` directly quantises original floating-point weights with
+        their L2 norms. It must not be used to recover lost CQ precision.
 
     Returns a dict with ``path``, ``bytes`` (whole file), ``tensors`` (record
     count) and the per-dtype / per-kind byte breakdown.
     """
+    if cq_mode not in ("inverse", "master"):
+        raise ValueError(f"unknown CQ encoding mode: {cq_mode!r}")
     keep, head_rows, site_map, new_global, new_sites = _select_layers(model, depth)
 
     out_cfg = cact_config_from_model(model, num_layers=len(keep),
@@ -645,7 +656,7 @@ def export_cact(model, path: str, *, bits=None, per_tensor_bits=None, tokenizer=
             None, None)
         _assert_all_placed(model, full)
 
-    tensors = [_emit_tensor(p, _placement_array(mt, p)) for p in placements]
+    tensors = [_emit_tensor(p, _placement_array(mt, p), cq_mode) for p in placements]
 
     expected = tensor_names(out_cfg, head_codes=model.config.head_codes,
                             has_tokenizer=True)

@@ -1,4 +1,4 @@
-"""Task-level scoring and a budgeted Needle CQ re-encoding experiment."""
+"""Budgeted CQ search with a task score or label-free teacher targets."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from .artifacts import ENGINE_VERSION, PINS, file_sha256
+from .artifacts import DEFAULT_CACHE, ENGINE_VERSION, PINS, file_sha256
 from .official import run_official
 
 
@@ -66,35 +66,81 @@ def _score_in_worker(python, cache, path, split):
 
 def search_needle(source, out, *, depth, budget, sdk_python, cache,
                   n_inits=3, n_iter=5, seed=0):
-    """Compare measured task scores, not synthetic bitwidth or logit proxies."""
-    from MiCoCact import CactArchive, slice_archive
-    from MiCoNeedleGen import archive_bit_map, export_cact
-    from models.Needle import SimpleAttentionNetwork
-    from .policy import CactusEvaluator, NeedlePolicy
+    """Original SDK smart-home search entry point."""
+    return search_cq(source, out, family='needle3', depth=depth, budget=budget,
+                     sdk_python=sdk_python, cache=cache, n_inits=n_inits, n_iter=n_iter, seed=seed)
+
+
+def search_cq(source, out, *, family, budget, depth=None, objective='accuracy',
+              checkpoint=None, teacher='release', calibration=None, holdout=None,
+              temperature=1., max_new=None, n_inits=3, n_iter=5, seed=0,
+              sdk_python=sys.executable, cache=DEFAULT_CACHE):
+    """Search an exact file budget. Holdout scores are computed only for the winner."""
+    from MiCoCact import CactArchive, WhistleArchive, slice_archive
+    from .policy import CactusEvaluator, NeedlePolicy, WhistlePolicy
+    from .variants import VariantBank, WhistleMaster
 
     out = Path(out)
     if out.exists():
         raise FileExistsError(f'output already exists: {out}')
+    if family not in ('needle3', 'whistle') or objective not in ('accuracy', 'kl', 'cosine'):
+        raise ValueError('unsupported family or search objective')
+    if n_inits < 1 or n_iter < 0:
+        raise ValueError('n_inits must be positive and n_iter nonnegative')
+    task = objective == 'accuracy'
+    if task and (family != 'needle3' or calibration or holdout or max_new is not None
+                 or teacher != 'release' or temperature != 1.):
+        raise ValueError('accuracy uses the built-in Needle smart-home suite, not teacher inputs')
+    if not task and not calibration:
+        raise ValueError('unlabeled search requires --calibration <inputs.jsonl>')
+    if teacher not in ('release', 'master') or (teacher == 'master' and checkpoint is None):
+        raise ValueError('use --master with --teacher master')
+    if family == 'whistle' and depth is not None:
+        raise ValueError('Whistle search keeps encoder and decoder depth fixed; omit --depth')
+    if family == 'needle3' and objective == 'cosine':
+        raise ValueError('use kl for Needle token distributions')
     out.parent.mkdir(exist_ok=True, parents=True)
-    with tempfile.TemporaryDirectory(dir=out.parent) as workdir:
-        rung = Path(workdir) / 'rung.cact'
-        info = slice_archive(source, depth, rung)
-        archive = CactArchive(rung)
-        policy = NeedlePolicy(archive)
-        model = SimpleAttentionNetwork.from_archive(archive, device='cpu').eval()
-        candidate = Path(workdir) / 'candidate.cact'
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        workdir = Path(tmp)
+        if family == 'needle3':
+            full = CactArchive(source)
+            depth = full.config.num_layers if depth is None else depth
+            info = slice_archive(source, depth, workdir / 'rung.cact')
+            archive = CactArchive(workdir / 'rung.cact')
+            policy = NeedlePolicy(archive, freeze_head=not task)
+        else:
+            full = archive = WhistleArchive(source)
+            policy = WhistlePolicy(archive, encoder_only=objective == 'cosine')
+            depth = archive.config.num_layers
+            info = {'kept_layers': list(range(depth))}
+        minimum = policy.size([2] * len(policy.knobs))
+        if budget < minimum:
+            raise ValueError(f'budget below minimum {minimum} bytes with fixed records')
+        master = None
+        if checkpoint is not None:
+            if family == 'needle3':
+                from .master import load_master
+                master = load_master(checkpoint, full)
+            else:
+                master = WhistleMaster(source, checkpoint)
+        if not task:
+            from .distill import Distillation
+            distill = Distillation(full, objective, calibration, holdout=holdout,
+                                   master_teacher=master if teacher == 'master' else None,
+                                   temperature=temperature, max_new=max_new)
+        variants = VariantBank(archive, policy, workdir, master=master, full=full)
+        candidate = workdir / 'candidate.cact'
         trials = []
 
-        def export(bits):
-            export_cact(model, candidate, per_tensor_bits=bits, source_archive=archive)
-            if archive_bit_map(candidate) != bits:
-                raise RuntimeError('export did not apply every physical CQ width')
-
         def score(bits):
-            export(bits)
-            size = candidate.stat().st_size
+            student = variants.export(candidate, bits)
+            size = student.size
             if size > budget:
                 raise RuntimeError(f'candidate exceeds budget: {size} > {budget}')
+            if not task:
+                metrics = distill.score(student)
+                trials.append({'bytes': size, 'sha256': file_sha256(candidate), **metrics})
+                return -metrics['loss']  # MiCoSearcher maximizes; reports keep positive distances.
             result = _score_in_worker(sdk_python, cache, candidate, 'calibration')
             trials.append({'bytes': size, 'sha256': result['sha256'],
                            'accuracy': result['accuracy'], 'failed_ids': result['failed_ids'],
@@ -104,21 +150,34 @@ def search_needle(source, out, *, depth, budget, sdk_python, cache,
 
         evaluator = CactusEvaluator(policy, score)
         with contextlib.redirect_stdout(sys.stderr):  # keep the report valid JSON
-            best, accuracy = evaluator.search(budget, n_iter=n_iter, n_inits=n_inits, seed=seed)
+            best, value = evaluator.search(budget, n_iter=n_iter, n_inits=n_inits, seed=seed)
         for trial, scheme in zip(trials, evaluator.scores, strict=True):
             if trial['bytes'] != policy.size(scheme):
                 raise RuntimeError('predicted and exported archive sizes differ')
             trial['widths'] = scheme
-        export(policy.bits(best))
-        if file_sha256(candidate) != trials[list(evaluator.scores).index(best)]['sha256']:
+        winner = trials[list(evaluator.scores).index(best)]
+        student = variants.export(candidate, policy.bits(best))
+        digest = file_sha256(candidate)
+        if digest != winner['sha256']:
             raise RuntimeError('winning archive was not reproducible')
-        holdout = _score_in_worker(sdk_python, cache, candidate, 'holdout')
+        if task:
+            details = {'backend': 'mico-export/cactus-official', 'engine': ENGINE_VERSION,
+                       'engine_revision': PINS['engine'].revision, 'objective': objective,
+                       'calibration_accuracy': value,
+                       'holdout': _score_in_worker(sdk_python, cache, candidate, 'holdout')}
+        else:
+            details = {'backend': 'mico-torch/A8/KV8', 'teacher': teacher,
+                       'calibration_loss': winner['loss'], **distill.metadata(),
+                       'holdout': distill.score(student, 'holdout') if holdout else None}
+        report = {'family': family, 'source_sha256': file_sha256(source),
+                  'master_sha256': file_sha256(checkpoint) if checkpoint else None,
+                  'mode': 'master CQ quantization' if checkpoint else 'CQ re-encoding (not master weights)',
+                  'depth': depth, 'kept_layers': info['kept_layers'], 'budget_bytes': budget,
+                  'minimum_bytes': minimum, 'seed': seed, 'inits': n_inits, 'iterations': n_iter,
+                  'knobs': policy.knobs,
+                  'frozen_cq_records': len(policy.frozen), 'source_widths': policy.source,
+                  'source_bytes': archive.size, 'trials': trials, 'winner': dict(zip(policy.knobs, best)),
+                  'output': str(out), 'bytes': student.size, 'sha256': digest, **details}
+        json.dumps(report, allow_nan=False)
         os.link(candidate, out)  # publish only a reloaded, scored file, no clobber
-    return {'backend': 'mico-export/cactus-official', 'engine': ENGINE_VERSION,
-            'source_sha256': file_sha256(source), 'engine_revision': PINS['engine'].revision,
-            'mode': 'CQ re-encoding (not master weights)', 'depth': depth,
-            'kept_layers': info['kept_layers'], 'budget_bytes': budget, 'seed': seed,
-            'knobs': policy.knobs, 'source_widths': policy.source, 'source_bytes': archive.size,
-            'trials': trials, 'winner': dict(zip(policy.knobs, best)),
-            'calibration_accuracy': accuracy, 'holdout': holdout, 'output': str(out),
-            'bytes': out.stat().st_size, 'sha256': holdout['sha256']}
+    return report

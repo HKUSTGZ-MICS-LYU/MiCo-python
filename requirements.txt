@@ -19,5 +19,6 @@ torchao==0.17.0
 
 # for HuggingFace models and datasets
 transformers>=4.30.0
+safetensors>=0.4.0
 datasets>=2.10.0
 accelerate>=0.20.0

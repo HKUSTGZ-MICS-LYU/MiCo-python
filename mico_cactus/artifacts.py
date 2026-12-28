@@ -51,6 +51,18 @@ PINS = {
                        '239f2e5d2b7b58c82a6b2a6b2d226847db05b526394b5abe2fa732f798f7f1c9'),
 }
 
+# Keep the optional training checkpoints out of the original fetch/verify all.
+# These are the LFS SHA-256 digests at the same pinned model revisions.
+BASE_ARTIFACTS = tuple(PINS)
+PINS.update({
+    'needle3-master': Artifact('needle3', PINS['needle3'].revision,
+                               'checkpoints/needle3.safetensors', 242047978,
+                               'c234c70dccc7a9115e7c41ac2e41d3655fea3b85c245dd898b46179fb90c6c0c'),
+    'whistle-master': Artifact('whistle', PINS['whistle'].revision,
+                               'checkpoints/whistle.safetensors', 220618620,
+                               '5fd58c246f522ecee2b568b306598a3befdc274c225e3a7376abce277ab3d107'),
+})
+
 
 def file_sha256(path):
     digest = hashlib.sha256()
@@ -92,7 +104,8 @@ def fetch(name, root=DEFAULT_CACHE):
         raise RuntimeError(f'HF_HUB_OFFLINE is set; cannot fetch {path}')
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
-        staged = Path(scratch) / pin.filename
+        staged = _path(name, scratch)
+        staged.parent.mkdir(parents=True, exist_ok=True)
         with urllib.request.urlopen(pin.url, timeout=60) as response, staged.open('xb') as dst:
             if name == 'engine':
                 wheel = response.read(_WHEEL_BYTES + 1)

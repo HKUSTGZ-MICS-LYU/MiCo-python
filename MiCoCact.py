@@ -1,4 +1,4 @@
-"""Cactus 4 archive index and Needle 3 reader/writer.
+"""Cactus 4 archive index and Needle 3 / Whistle readers and writer.
 
 The directory inside a ``.cact`` file is positional and nameless: 44 bytes per
 record carrying dtype, shape, offset, size, group and bits, and nothing that
@@ -14,7 +14,7 @@ Layout (little-endian throughout)::
     directory  num_tensors x 44 B
     blobs      64 B aligned
 
-Only the Needle 3 schema supports native inference, export and slicing.
+Only the Needle 3 schema supports ladder slicing.
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ __all__ = [
     "CactConfig",
     "CactTensor",
     "CactArchive",
+    "WhistleArchive",
     "CactIndex",
     "read_header",
     "read_directory",
@@ -314,13 +315,33 @@ def check_layout(hdr: dict, records: list, file_size=None) -> list:
 # --------------------------------------------------------------------------
 
 
+def _hada_layout(p, d, n):
+    a = 1 << ((n - 1).bit_length() // 2)
+    b = n // a
+    for key in ('d1', 'd2', 'b2', 'd3', 'd4'):
+        yield p + key, FP16, (n,)
+    for i in (1, 2, 3):
+        yield f'{p}w{i}a', FP16, (a, a)
+        yield f'{p}w{i}b', FP16, (b, b)
+    yield p + 'cond_v', FP16, (d, 8)
+    yield p + 'cond_u', FP16, (8, n)
+
+
+def _mhc_layout(p, layers, lanes, d):
+    for key in ('pre', 'post', 'res'):
+        yield p + 'mhc_a_' + key, FP16, (layers,)
+    for key in ('pre', 'post', 'res'):
+        yield p + 'mhc_b_' + key, FP16, (layers, lanes, lanes) if key == 'res' else (layers, lanes)
+    for key in ('pre', 'post', 'res'):
+        rows = layers * lanes * (lanes if key == 'res' else 1)
+        yield p + 'mhc_phi_' + key, CQ, (rows, lanes * d)
+
+
 def _decoder_layout(cfg: CactConfig):
     """Single source for the nameless shared decoder, including non-square heads."""
     d, h, v = cfg.d_model, cfg.qk_head_dim, cfg.v_head_dim
     layers, lanes, n = cfg.num_layers, cfg.mhc_lanes, cfg.hada_n
     qkv = [('q', cfg.num_heads * h), ('k', cfg.num_kv_heads * h), ('v', cfg.num_kv_heads * v)]
-    a = 1 << ((n - 1).bit_length() // 2)
-    b = n // a
     yield 'embedding', CQ, (cfg.vocab_size, d)
     for layer in range(layers):
         p = f'layer{layer:02d}.'
@@ -337,20 +358,8 @@ def _decoder_layout(cfg: CactConfig):
         yield p + 'post_norm', FP16, (d,)
         yield p + 'attn_gate', FP16, (1,)
         yield p + 'pre_hada', FP16, (d,)
-        for key in ('d1', 'd2', 'b2', 'd3', 'd4'):
-            yield p + key, FP16, (n,)
-        for i in (1, 2, 3):
-            yield f'{p}w{i}a', FP16, (a, a)
-            yield f'{p}w{i}b', FP16, (b, b)
-        yield p + 'cond_v', FP16, (d, 8)
-        yield p + 'cond_u', FP16, (8, n)
-    for key in ('pre', 'post', 'res'):
-        yield 'mhc_a_' + key, FP16, (layers,)
-    for key in ('pre', 'post', 'res'):
-        yield 'mhc_b_' + key, FP16, (layers, lanes, lanes) if key == 'res' else (layers, lanes)
-    for key in ('pre', 'post', 'res'):
-        rows = layers * lanes * (lanes if key == 'res' else 1)
-        yield 'mhc_phi_' + key, CQ, (rows, lanes * d)
+        yield from _hada_layout(p, d, n)
+    yield from _mhc_layout('', layers, lanes, d)
     yield 'hada_p1', FP32, (n,)
     yield 'hada_p2', FP32, (n,)
     for site in range(len(cfg.engram_sites)):
@@ -360,6 +369,55 @@ def _decoder_layout(cfg: CactConfig):
         yield p + 'value_proj', CQ, (d, d)
         yield p + 'taps', FP16, (cfg.engram_conv_taps, d)
     yield 'final_norm', FP16, (d,)
+
+
+def _whistle_layout(cfg, manifest):
+    """Audio v1 extension in upstream audio_tensors order. Cross K/V use all heads."""
+    _, _, text, layers, lanes, kernel, stem, stages, mels, _, fft, win, hop = map(int, manifest)
+    if (text >= cfg.vocab_size or not kernel % 2 or stages > 16 or not hop <= win <= fft
+            or cfg.hada_n != 1 << (cfg.d_model - 1).bit_length()):
+        raise ValueError('invalid Whistle manifest or decoder dimensions')
+    d, h, v = cfg.d_model, cfg.qk_head_dim, cfg.v_head_dim
+
+    def projections(p, kv):
+        yield p + 'q_proj', CQ, (cfg.num_heads * h, d)
+        yield p + 'k_proj', CQ, (kv * h, d)
+        yield p + 'v_proj', CQ, (kv * v, d)
+        yield p + 'gate_proj', CQ, (cfg.num_heads * v, d)
+        yield p + 'out_proj', CQ, (d, cfg.num_heads * v)
+
+    yield 'audio.manifest', FP32, (13,)
+    for i in range(cfg.num_layers):
+        p = f'layer{i:02d}.'
+        yield p + 'cross_norm', FP16, (d,)
+        yield from projections(p + 'cross.', cfg.num_heads)
+        yield p + 'cross_q_norm', FP16, (h,)
+        yield p + 'cross_k_norm', FP16, (h,)
+        yield p + 'post_cross_norm', FP16, (d,)
+        yield p + 'cross_gate', FP16, (1,)
+    yield 'pe_gate', FP16, (1,)
+    for i in range(layers):
+        p = f'encoder{i:02d}.'
+        for key in ('pre_hada_norm_0', 'ZCRMSNorm_0', 'post_attn_norm',
+                    'conv_norm', 'conv_out_norm', 'pre_hada_norm'):
+            yield p + key, FP16, (d,)
+        yield from projections(p, cfg.num_kv_heads)
+        yield p + 'q_norm', FP16, (h,)
+        yield p + 'k_norm', FP16, (h,)
+        yield p + 'attn_gate', FP16, (1,)
+        yield p + 'pw1', CQ, (2 * d, d)
+        yield p + 'pw2', CQ, (d, d)
+        yield p + 'dw', FP16, (kernel, d)
+        for key in ('hadamard_mlp_0.', 'hadamard_mlp.'):
+            yield from _hada_layout(p + key, d, cfg.hada_n)
+    yield from _mhc_layout('encoder.', layers, lanes, d)
+    yield 'encoder.final_norm', FP16, (d,)
+    yield 'stem.w', FP16, (9, stem)
+    for i in range(1, stages):
+        yield f'stem.dw_{i}', FP16, (9, stem)
+        yield f'stem.pw_{i}', CQ, (stem, stem)
+    yield 'stem.out', CQ, (d, stem * ((mels + (1 << stages) - 1) >> stages))
+    yield 'mel', FP32, (fft // 2 + 1, mels)
 
 
 def tensor_names(config: CactConfig, head_codes=(2,), has_tokenizer: bool = True) -> list:
@@ -418,7 +476,7 @@ def raw_tensor(name: str, blob: bytes) -> CactTensor:
 
 def write_cact(path: str, config: CactConfig, tensors, tokenizer: bytes | None = None,
                codebooks: np.ndarray | None = None) -> dict:
-    """Write a Needle 3 archive.
+    """Write a Cactus archive.
 
     ``tensors`` must already be in positional order (see :func:`tensor_names`);
     the tokenizer blob, when given, is appended as the final RAW record.
@@ -522,7 +580,8 @@ class CactIndex:
                     raise ValueError('invalid Whistle encoder geometry')
                 if len(rr) != t + 1 + 10 * cfg.num_layers + 1 + 43 * m[3] + 10 + 2 * m[7] + 2:
                     raise ValueError('unexpected Whistle encoder length')
-                self._expect(-2, FP32, (int(m[10]) // 2 + 1, int(m[8])))
+                for i, (_, dtype, shape) in enumerate(_whistle_layout(cfg, m), start=t):
+                    self._expect(i, dtype, shape)
                 self.family = 'whistle'
             elif len(m) == 36 and m[:3] == (4721, 8192, 512):
                 # Only the pinned vision tail is recognized. Its contents are
@@ -531,7 +590,7 @@ class CactIndex:
                     raise ValueError('unexpected Mirage encoder length')
                 self._expect(-2, FP32, (306,))
                 self.family = 'mirage'
-            if self.family in ('whistle', 'mirage'):
+            if self.family == 'mirage':
                 for layer in range(cfg.num_layers):
                     start = t + 1 + layer * 10
                     self._expect(start, FP16, (cfg.d_model,))
@@ -584,23 +643,27 @@ class CactIndex:
         }
 
 
-class CactArchive:
-    """Read-only view of a Needle 3 archive with positional names attached."""
+class _NamedArchive:
+    """Shared payload access. Keep the family-specific entry points disjoint."""
 
     def __init__(self, path: str):
         self.path = path
         with open(path, "rb") as fh:
             self.raw = fh.read()
         index = CactIndex(self.raw)
-        if index.family != 'needle3':
-            raise ValueError(f'Needle 3 required; cannot load {index.family} as text weights')
+        if index.family != self.family:
+            raise ValueError(f'{self.family} required; cannot load {index.family} weights')
         self.header = index.header
         self.config = index.config
         self.records = index.records
         self.codebooks = np.asarray(self.header["codebooks"], dtype=np.float32)
 
         self.head_codes = index.head_codes
-        self.names = tensor_names(self.config, self.head_codes, has_tokenizer=True)
+        self.manifest = index.manifest
+        self._types = {n: dtype for n, dtype, _ in _decoder_layout(self.config)}
+        self._types.update(self._extension_types())
+        self._types['tokenizer'] = RAW
+        self.names = list(self._types)
         if len(self.names) != len(self.records):
             raise ValueError(
                 f"positional name map has {len(self.names)} entries but the "
@@ -620,29 +683,10 @@ class CactArchive:
             problems.append("name/record count mismatch")
             return problems
         for name, r in zip(self.names, self.records):
-            try:
-                expect = self._expected_pattern(name)
-            except KeyError:
-                continue
-            if expect is not None and r["dtype"] != expect:
+            expect = self._types[name]
+            if r["dtype"] != expect:
                 problems.append(f"{name}: dtype {DTYPE_NAMES[r['dtype']]} != {DTYPE_NAMES[expect]}")
         return problems
-
-    def _expected_pattern(self, name: str):
-        if name == "embedding":
-            return CQ
-        if name in ("mhc_phi_pre", "mhc_phi_post", "mhc_phi_res"):
-            return CQ
-        if name.endswith((".q_proj", ".k_proj", ".v_proj", ".gate_proj", ".out_proj",
-                          ".tables", ".key_proj", ".value_proj")):
-            return CQ
-        if name.endswith((".probes", ".query", ".proj")) and "_head." in name:
-            return CQ
-        if name == "tokenizer":
-            return RAW
-        if name in ("hada_p1", "hada_p2"):
-            return FP32
-        return FP16
 
     # -- access ------------------------------------------------------------
 
@@ -695,6 +739,27 @@ class CactArchive:
         r = self.record(name)
         return CactTensor(name, r["dtype"], r["shape"], self.blob(name),
                           r["group"], r["bits"])
+
+
+class CactArchive(_NamedArchive):
+    """Read-only view of a Needle 3 archive with positional names attached."""
+
+    family = 'needle3'
+
+    def _extension_types(self):
+        names = tensor_names(self.config, self.head_codes, has_tokenizer=False)
+        for name in names[len(self._types):]:
+            yield name, CQ if name.endswith(('.probes', '.query', '.proj')) else FP16
+
+
+class WhistleArchive(_NamedArchive):
+    """Audio v1 weights: shared decoder, cross attention, encoder, frontend and BPE."""
+
+    family = 'whistle'
+
+    def _extension_types(self):
+        for name, dtype, _ in _whistle_layout(self.config, self.manifest):
+            yield name, dtype
 
 
 # --------------------------------------------------------------------------

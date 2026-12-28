@@ -1,4 +1,4 @@
-"""Command line for pinned Cactus artifacts, official inference and native Needle."""
+"""Pinned Cactus artifacts, official tasks and native Needle / Whistle inference and search."""
 
 import argparse
 import json
@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 
-from .artifacts import DEFAULT_CACHE, ENGINE_VERSION, PINS, check_host, fetch, file_sha256, verify
+from .artifacts import BASE_ARTIFACTS, DEFAULT_CACHE, ENGINE_VERSION, PINS, check_host, fetch, file_sha256, verify
 from .official import TASKS, run_official
 
 
@@ -38,12 +38,28 @@ def _parser():
     p.add_argument('--archive', type=Path)
     p.add_argument('--tokens', default='2,10,20,30,40')
     p.add_argument('--max-new', type=int, default=5)
+    p = commands.add_parser('whistle', help='native PyTorch audio features or greedy transcription')
+    p.add_argument('task', choices=('embed', 'transcribe'))
+    p.add_argument('audio', type=Path, help='16 kHz mono PCM16 WAV, at most 30 s')
+    p.add_argument('--archive', type=Path)
+    p.add_argument('--language', help='optional forced language code for transcription')
+    p.add_argument('--max-new', type=int, default=64)
     p = commands.add_parser('slice', help='export a smaller Needle depth rung')
     p.add_argument('--archive', type=Path)
     p.add_argument('--depth', type=int, required=True)
     p.add_argument('--out', type=Path, required=True)
-    p = commands.add_parser('search', help='search Needle CQ2/CQ4 using actual smart-home calls')
-    p.add_argument('--depth', type=int, required=True)
+    p = commands.add_parser('search', help='CQ2/CQ4 MPQ with task labels or a frozen teacher')
+    p.add_argument('--family', choices=('needle3', 'whistle'), default='needle3')
+    p.add_argument('--depth', type=int, help='Needle only; default: full decoder')
+    p.add_argument('--objective', choices=('accuracy', 'kl', 'cosine'), default='accuracy',
+                   help='SDK smart-home accuracy, native token KL or Whistle feature cosine')
+    p.add_argument('--master', action='store_true', help='quantize from the verified safetensors checkpoint')
+    p.add_argument('--teacher', choices=('release', 'master'), default='release',
+                   help='full-depth teacher; master requires --master')
+    p.add_argument('--calibration', type=Path, help='unlabeled JSONL: text / tokens for Needle, audio for Whistle')
+    p.add_argument('--holdout', type=Path, help='disjoint unlabeled JSONL, evaluated only after selection')
+    p.add_argument('--temperature', type=float, default=1., help='positive KL softmax temperature')
+    p.add_argument('--max-new', type=int, help='teacher rollout cap: Needle default 0 scores input prefixes; Whistle 64')
     p.add_argument('--budget-bytes', type=int, required=True)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--sdk-python', default=sys.executable, help='Python with cactus-compute==4.4.0')
@@ -101,7 +117,7 @@ def _native(path, tokens, count):
 def _execute(args):
     if args.action in ('fetch', 'verify'):
         op = fetch if args.action == 'fetch' else verify
-        names = PINS if args.name == 'all' else [args.name]
+        names = BASE_ARTIFACTS if args.name == 'all' else [args.name]
         return {k: {'path': str(op(k, args.cache)), 'revision': PINS[k].revision,
                     'bytes': PINS[k].size, 'sha256': PINS[k].sha256} for k in names}
     if args.action in ('run', 'smart-home'):
@@ -109,13 +125,28 @@ def _execute(args):
     if args.action == 'inspect':
         from MiCoCact import CactIndex
         return CactIndex(args.archive).summary()
+    if args.action == 'whistle':
+        from MiCoCact import WhistleArchive
+        from .audio import run_whistle
+        src = args.archive or verify('whistle', args.cache)
+        result = run_whistle(WhistleArchive(src), args.audio, task=args.task, language=args.language,
+                             max_new=args.max_new)
+        return dict(family='whistle', backend='mico-torch/A8/KV8', task=args.task,
+                    sha256=file_sha256(src), result=result)
     if args.action == 'search':
-        from .evaluate import search_needle
-        check_host()
-        verify('engine', args.cache)
-        return search_needle(verify('needle3', args.cache), args.out, depth=args.depth,
-                             budget=args.budget_bytes, sdk_python=args.sdk_python, cache=args.cache,
-                             n_inits=args.inits, n_iter=args.iterations, seed=args.seed)
+        from .evaluate import search_cq
+        if args.objective == 'accuracy':
+            if args.family != 'needle3':
+                raise ValueError('Whistle search requires --objective kl or cosine')
+            check_host()
+            verify('engine', args.cache)
+        checkpoint = verify(args.family + '-master', args.cache) if args.master else None
+        return search_cq(verify(args.family, args.cache), args.out, family=args.family, depth=args.depth,
+                         budget=args.budget_bytes, sdk_python=args.sdk_python, cache=args.cache,
+                         n_inits=args.inits, n_iter=args.iterations, seed=args.seed,
+                         checkpoint=checkpoint, objective=args.objective, teacher=args.teacher,
+                         calibration=args.calibration, holdout=args.holdout,
+                         temperature=args.temperature, max_new=args.max_new)
     src = args.archive or verify('needle3', args.cache)
     if args.action == 'needle':
         return _native(src, args.tokens, args.max_new)
@@ -137,7 +168,7 @@ def main(argv=None):
         os.environ.update(HF_HUB_OFFLINE='1', CACTUS_TELEMETRY='0')
     try:
         print(json.dumps(_execute(args), ensure_ascii=False, allow_nan=False))
-    except (ValueError, OSError, RuntimeError, ImportError, OverflowError) as exc:
+    except (ValueError, OSError, RuntimeError, ImportError, OverflowError, FloatingPointError) as exc:
         print(f'cactus: {exc}', file=sys.stderr)
         return 1
     return 0

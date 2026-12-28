@@ -713,7 +713,7 @@ class NeedleLayer(nn.Module):
                site_flags: Optional[torch.Tensor],
                engram_kv: Optional[Tuple[torch.Tensor, torch.Tensor]],
                p1: torch.Tensor, p2: torch.Tensor, quant: bool,
-               kv_quant: bool) -> torch.Tensor:
+               kv_quant: bool, *, cross=None) -> torch.Tensor:
         if engram_kv is not None:
             ek, ev = engram_kv
             alpha = torch.sigmoid(
@@ -727,6 +727,12 @@ class NeedleLayer(nn.Module):
         h = self.post_norm(h)
         x = skip + torch.sigmoid(self.attn_gate) * h
 
+        # Audio conditions each block here, inside the shared mHC residual.
+        # Pass projected K/V per request; do not store input state on the layer.
+        if cross is not None:
+            attention, memory = cross
+            x = attention(x, memory)
+
         skip = x
         h = self.pre_hada(x)
         h = self.hadamard_mlp(h, p1, p2)
@@ -736,7 +742,8 @@ class NeedleLayer(nn.Module):
                 cos: torch.Tensor, sin: torch.Tensor,
                 site_flags: Optional[torch.Tensor],
                 engram_kv: Optional[Tuple[torch.Tensor, torch.Tensor]],
-                p1: torch.Tensor, p2: torch.Tensor, quant: bool, kv_quant: bool = False
+                p1: torch.Tensor, p2: torch.Tensor, quant: bool, kv_quant: bool = False,
+                **block_kwargs
                 ) -> torch.Tensor:
         B, T, n, C = stream.shape
         xf = stream.float()
@@ -745,7 +752,7 @@ class NeedleLayer(nn.Module):
                              + self.mhc.b_pre + self.mhc.pre_off)
         u = torch.einsum("btn,btnc->btc", hpre, xf)
         y = self._block(u, mask, cos, sin, site_flags, engram_kv, p1, p2, quant,
-                        kv_quant) - u
+                        kv_quant, **block_kwargs) - u
         hpost = 2.0 * torch.sigmoid(self.mhc.a_post * self.mhc.phi_post(nx)
                                     + self.mhc.b_post + self.mhc.post_off)
         res = self.mhc.phi_res(nx)

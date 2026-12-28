@@ -1,4 +1,4 @@
-"""Needle CQ2/CQ4 controls and full-file budgets for one already-sliced archive."""
+"""CQ2/CQ4 controls and full-file budgets for a fixed archive geometry."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import re
 from numbers import Integral
 from typing import Callable
 
-from MiCoCact import ALIGN, CQ, RAW, CactArchive
+from MiCoCact import ALIGN, CQ, RAW, CactArchive, WhistleArchive
 from MiCoCQ import CQ_GROUP_SIZE, row_layout
 
 
@@ -36,15 +36,10 @@ def _cq_span(record: dict, bits: int) -> int:
     return _aligned(rows * (packed + 2 * norms))
 
 
-class NeedlePolicy:
-    """Group only recognized CQ records. Other CQ records retain their source width.
+class _ArchivePolicy:
+    """Only group recognized CQ records. Split already mixed groups to preserve the input."""
 
-    Pass ``bits(scheme)`` to ``export_cact(per_tensor_bits=...)`` with the same
-    geometry and tokenizer. An already mixed group gets individual controls so
-    that ``source`` still represents the input exactly.
-    """
-
-    def __init__(self, archive: CactArchive):
+    def __init__(self, archive, group):
         problems = archive.check()
         if problems:
             raise ValueError(problems[0])
@@ -62,7 +57,7 @@ class NeedlePolicy:
                 continue
             if record["group"] != CQ_GROUP_SIZE or record["bits"] not in (2, 4):
                 raise ValueError(f"{name}: expected CQ2/CQ4 with group {CQ_GROUP_SIZE}")
-            knob = _knob(name)
+            knob = group(name)
             if knob is None:
                 self.frozen[name] = record["bits"]
                 self._base += _aligned(record["nbytes"])
@@ -119,6 +114,16 @@ class NeedlePolicy:
         minimum = (2,) * len(self.knobs)
         rng = random.Random(seed)
         pool = dict.fromkeys([minimum, self.source])
+        # A near-release policy can be very unlikely under random promotions
+        # (e.g. a 16 MiB Whistle with a CQ4 embedding and both mHC groups CQ2).
+        if self.size(self.source) > budget:
+            for reverse in (False, True):
+                anchor = list(self.source)
+                for i in sorted(range(len(anchor)), key=self._extra.__getitem__, reverse=reverse):
+                    anchor[i] = 2
+                    if self.size(anchor) <= budget:
+                        pool[tuple(anchor)] = None
+                        break
         for _ in range(256):
             candidate = list(minimum)
             remaining = int(budget) - self._base
@@ -130,10 +135,41 @@ class NeedlePolicy:
         return [list(s) for s in pool if self.size(s) <= budget]
 
 
+class NeedlePolicy(_ArchivePolicy):
+    """The confidence probe is not on the logits path: freeze it for KL search."""
+
+    def __init__(self, archive: CactArchive, *, freeze_head=False):
+        def group(name):
+            key = _knob(name)
+            return None if freeze_head and key == 'head' else key
+
+        super().__init__(archive, group)
+
+
+class WhistlePolicy(_ArchivePolicy):
+    """Feature-only scoring cannot observe decoder or cross-attention changes."""
+
+    def __init__(self, archive: WhistleArchive, *, encoder_only=False):
+        def group(name):
+            if name.startswith('stem.'):
+                return 'stem'
+            if name.startswith('encoder.mhc_phi_'):
+                return 'encoder_mhc'
+            if match := re.fullmatch(r'(encoder\d+)\.(?:[qkv]_proj|gate_proj|out_proj|pw[12])', name):
+                return match[1]
+            if encoder_only:
+                return None
+            if match := re.fullmatch(r'layer(\d+)\.cross\.(?:[qkv]|gate|out)_proj', name):
+                return 'cross' + match[1]
+            return _knob(name)
+
+        super().__init__(archive, group)
+
+
 class CactusEvaluator:
     """Scalar MiCoSearcher adapter. Make a new instance per scoring context."""
 
-    def __init__(self, policy: NeedlePolicy, scorer: Callable[[dict[str, int]], float]):
+    def __init__(self, policy: _ArchivePolicy, scorer: Callable[[dict[str, int]], float]):
         self.policy = policy
         self.scorer = scorer
         self.n_layers = self.dim = len(policy.knobs)

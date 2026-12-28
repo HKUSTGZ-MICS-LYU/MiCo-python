@@ -70,6 +70,18 @@ class TestArtifacts(unittest.TestCase):
             artifacts.verify('fixture', self.root)
         urlopen.assert_not_called()
 
+    @patch.dict(os.environ, HF_HUB_OFFLINE='0')
+    @patch('urllib.request.urlopen')
+    def test_optional_master_pins_do_not_change_fetch_all(self, urlopen):
+        self.assertEqual(set(artifacts.BASE_ARTIFACTS), {'needle3', 'whistle', 'mirage', 'engine'})
+        pin = artifacts.Artifact('fixture', 'a' * 40, 'checkpoints/master.safetensors', len(self.body),
+                                 hashlib.sha256(self.body).hexdigest())
+        urlopen.return_value = io.BytesIO(self.body)
+        with patch.dict(artifacts.PINS, optional=pin):
+            path = artifacts.fetch('optional', self.root)
+            self.assertEqual(path, self.root / pin.filename)
+            self.assertEqual(path.read_bytes(), self.body)
+
 
 class TestCactIndex(unittest.TestCase):
     @classmethod

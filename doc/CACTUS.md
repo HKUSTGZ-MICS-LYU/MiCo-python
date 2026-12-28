@@ -1,12 +1,14 @@
-# MiCo × Cactus 4：本地使用与首轮实验
+# MiCo × Cactus 4：本地使用与实验
 
 从 MiCo-python 根目录运行。**已有 `mico_env` 可以直接做归档检查、PyTorch 推理、CQ 搜索和 C 测试**。官方评分另用一个 Python 环境，避免覆盖 MiCo 使用的 Transformers / `huggingface_hub` 版本。本文记录已实现的部分，[接入计划](CACTUS_INTEGRATION_PLAN.md) 还列出了后续目标。
 
 | 模型 | 官方离线引擎 | MiCo 原生能力 |
 | --- | --- | --- |
 | Needle 3 | 工具提议、结构化提取、文本嵌入 | NumPy 参考、PyTorch、深度切片、CQ 导出与搜索、host C token 推理 |
-| Whistle | 语音转写、词时间戳、音频嵌入 | 只读识别与检查归档；未移植语音编码器和解码器 |
+| Whistle | 语音转写、词时间戳、音频嵌入 | 原生 PyTorch 音频前端、编码器、交叉注意力、贪心转写、CQ 搜索与导出 |
 | Mirage | 结构描述、字段提取 | 只读识别与检查归档；未移植视觉编码器、OCR 和分割头 |
+
+**没有任务标签？** 见 [Needle / Whistle 无标签 MPQ 搜索](CACTUS_MPQ.md)：用主权重生成 CQ2/CQ4 候选，按教师 token KL 或音频特征余弦距离搜索，不依赖官方 SDK。下文第 4 节保留有标签的 `smart_home` 基线。
 
 ## 1. 准备一次，离线复用
 
@@ -26,7 +28,7 @@ python -m mico_cactus inspect data/cactus/whistle.cact
 python -m mico_cactus inspect data/cactus/mirage.cact
 ```
 
-只有 `fetch` 联网。也可只取 `needle3`、`whistle`、`mirage` 或 `engine`。`--cache DIR` 放在子命令**之前**，自定义目录内放三份 `.cact` 和 `libcactus.so`。默认 Needle 路径与原生测试和 C 项目共用。未校验的下载不进入缓存；若已有文件损坏，先另存排查，工具不会静默覆盖。不要提交权重、SDK、ELF 或生成的测试数据。
+只有 `fetch` 联网。也可只取 `needle3`、`whistle`、`mirage` 或 `engine`。`all` 不包含可选的 `needle3-master` 和 `whistle-master`，须单独获取。`--cache DIR` 放在子命令**之前**，自定义目录内放三份 `.cact` 和 `libcactus.so`，主权重放在其 `checkpoints/` 下。默认 Needle 路径与原生测试和 C 项目共用。未校验的下载不进入缓存；若已有文件损坏，先另存排查，工具不会静默覆盖。不要提交权重、SDK、ELF 或生成的测试数据。
 
 [资源清单](../mico_cactus/artifacts.py) 固定模型 revision、长度和 SHA-256；引擎按 [4.2.2 manifest](https://huggingface.co/Cactus-Compute/cactus/blob/7a7cdaecce37d83bea9060a1b8be81daba02c00c/releases/4.2.2/manifest.json) 校验 wheel，再校验解出的动态库。[上游下载器](https://github.com/cactus-compute/cactus/blob/6712734e596a82a10ce8ad83624bbae5b4966308/cactus/agent/fetch.py) 是版本依据。上游代码、引擎与基座权重标为 Apache-2.0，再分发时分别核对许可证和声明。`inspect` 是结构检查，不是来源认证；自定义归档必须来自可信来源。
 
@@ -51,7 +53,39 @@ python examples/cactus_smoke.py --sdk-python "$SDK"
 
 该命令会复跑官方 `smart_home` 的 32 个输入，合成 5 段英语和 1 段静音，再绘制 6 张几何图。示例将第一段转写和限定颜色选项组成开灯请求，校验提议为 `set_lights(room="kitchen", on=true, color="red")`。这验证接口与数据流，不是 ASR 或视觉基准。未提供资源时直接报错，不会以跳过冒充通过。
 
-## 3. 原生 Needle 3
+## 3. 原生 PyTorch 推理
+
+### Whistle
+
+```sh
+python -m mico_cactus whistle transcribe clip.wav
+python -m mico_cactus whistle transcribe clip.wav --language en --max-new 80
+python -m mico_cactus whistle embed clip.wav
+```
+
+输入为 16 kHz 单声道 PCM16 WAV，非空且不超过 30 秒。`--archive` 可载入可信的本地搜索产物。`embed` 返回按帧展开的浮点列表；Python 中可直接取 `[帧数, 512]`：
+
+```python
+import torch
+from MiCoCact import WhistleArchive
+from mico_cactus.audio import load_pcm
+from models.Whistle import WhistleEncoder
+from models.WhistleDecoder import WhistleDecoder
+
+a = WhistleArchive('data/cactus/whistle.cact')
+encoder = WhistleEncoder.from_archive(a).eval()
+decoder = WhistleDecoder.from_archive(a).eval()
+with torch.inference_mode():
+    memory = encoder(load_pcm('clip.wav'))  # 尚未加位置编码
+    ids = decoder.generate(memory)          # 语言标记、文本、可选 EOS；不含 BOS
+print(decoder.languages[ids[0] - decoder.text], decoder.tokenizer.decode(ids[1:]))
+```
+
+前端用完整 320 点分块计算增益，居中补零、400 点对称 Hann、512 点 FFT、160 点步长、归档 mel 矩阵，逐通道做样本标准差归一化。编码器在三次下采样后做双向注意力，输出未加 PE 的帧；解码器加门控位置编码后预计算跨注意力 K/V，自注意力重算完整前缀。支持自动选语言或指定 `en/de/fr/es/it/nl/pl`。CLI 对全零 PCM 直接返回空文本，底层贪心模型本身可能对静音生成文字。不是完整 VAD，也没有复现 SDK 的 beam、偏词、时间戳或流式推理。
+
+对照 [Porting Whistle](https://cactuscompute.com/blog/porting-whistle) 和本地引擎 4.2.2：6 条 `flite:slt` 合成英语的整段嵌入余弦 0.999534–0.999643，最差帧 0.999050；30 秒重复语音 375 帧，整段 0.999664。并非逐元素相等：2 秒 440 Hz 恒幅单音仅 0.947685，直流 0.976743。保留稳定的 PyTorch SiLU，没有为特定波形硬编码引擎行为。
+
+### Needle 3
 
 ```sh
 python -m mico_cactus needle --tokens 2,10,20,30,40 --max-new 5
@@ -105,7 +139,7 @@ python -m mico_cactus search --depth 8 --budget-bytes 16777216 \
 ## 5. Host C 与回归
 
 ```sh
-python -m pytest -q tests/test_needle_*.py tests/test_cactus_*.py
+python -m pytest -q tests/test_needle_*.py tests/test_cactus_*.py tests/test_whistle_*.py
 python examples/needle_gen_cq_golden.py
 python examples/needle_make_fixture.py
 python examples/needle_make_fixture.py --windowed
