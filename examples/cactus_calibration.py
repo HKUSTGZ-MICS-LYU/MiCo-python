@@ -1,9 +1,10 @@
 """Generate small, disjoint, unlabeled JSONL inputs. No model, SDK or download.
 
-    python examples/cactus_calibration.py output/cactus-inputs --audio
+    python examples/cactus_calibration.py output/cactus-inputs --audio --images
 
 --audio requires FFmpeg with the flite filter. Speech search sees WAV paths
 only. The phrases are available here for a separate transcription sanity check.
+--images draws simple signs and geometric objects with Pillow (>=10.1).
 """
 
 import argparse
@@ -24,6 +25,36 @@ PHRASES = {
         'Turn off the bedroom light.', 'Leave the oven alone.',
     ),
 }
+
+
+def _images(root, split):
+    from PIL import Image, ImageDraw, ImageFont
+
+    # Mix aspect ratios, shapes, and Latin lettering. The manifest contains
+    # only the local path, never a colour, transcription, or object label.
+    images = {
+        'calibration': ((320, 280, 'red', ''), (300, 460, 'blue', ''),
+                        (620, 310, 'green', ''), (420, 360, 'purple', ''),
+                        (480, 240, 'navy', 'OPEN'), (390, 290, 'red', 'STOP'),
+                        (600, 300, 'black', 'Gate 42'), (384, 384, 'green', 'PARK')),
+        'holdout': ((400, 400, 'blue', ''), (270, 370, 'orange', ''),
+                    (510, 210, 'black', 'HELLO'), (620, 360, 'navy', 'Room 7')),
+    }
+    with (root / f'{split}-image.jsonl').open('x', encoding='utf-8') as f:
+        for i, (w, h, color, text) in enumerate(images[split]):
+            image = Image.new('RGB', (w, h), 'white')
+            draw = ImageDraw.Draw(image)
+            box = (40, 30, w - 40, h - 30)
+            if text:
+                font = ImageFont.load_default(size=min(80, (w - 100) // len(text)))
+                draw.text((w // 2, h // 2), text, font=font, anchor='mm', fill=color)
+            elif i % 2:
+                draw.rectangle(box, fill=color)
+            else:
+                draw.ellipse(box, fill=color)
+            path = root / f'{split}-{i}.png'
+            image.save(path)
+            print(json.dumps({'image': path.name}), file=f)
 
 
 def tool_prompt(phrase):
@@ -47,6 +78,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path, help='new directory, must not already exist')
     parser.add_argument('--audio', action='store_true')
+    parser.add_argument('--images', action='store_true')
     args = parser.parse_args()
     args.out.mkdir(parents=True)
     for split, phrases in PHRASES.items():
@@ -57,6 +89,8 @@ def main():
         with (args.out / f'{split}-tools.jsonl').open('x', encoding='utf-8') as f:
             for phrase in phrases:
                 print(json.dumps({'text': tool_prompt(phrase)}), file=f)
+        if args.images:
+            _images(args.out, split)
         if not args.audio:
             continue
         with (args.out / f'{split}-audio.jsonl').open('x', encoding='utf-8') as f:

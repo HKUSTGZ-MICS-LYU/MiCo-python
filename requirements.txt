@@ -6,6 +6,9 @@ botorch>=0.9.0
 gekko>=1.0.0
 matplotlib>=3.5.0
 
+# Mirage image preprocessing and synthetic calibration signs
+Pillow>=10.1.0
+
 # for Audio Dataset
 torchaudio>=2.0.0
 torchcodec>=0.1.0

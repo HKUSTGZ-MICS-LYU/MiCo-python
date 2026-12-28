@@ -6,9 +6,9 @@
 | --- | --- | --- |
 | Needle 3 | 工具提议、结构化提取、文本嵌入 | NumPy 参考、PyTorch、深度切片、CQ 导出与搜索、host C token 推理 |
 | Whistle | 语音转写、词时间戳、音频嵌入 | 原生 PyTorch 音频前端、编码器、交叉注意力、贪心转写、CQ 搜索与导出 |
-| Mirage | 结构描述、字段提取 | 只读识别与检查归档；未移植视觉编码器、OCR 和分割头 |
+| Mirage | 结构描述、字段提取 | 原生 PyTorch 视觉主干、检测/文字框、实例掩码、CTC OCR、带区域引用的紧凑描述、CQ 搜索与导出 |
 
-**没有任务标签？** 见 [Needle / Whistle 无标签 MPQ 搜索](CACTUS_MPQ.md)：用主权重生成 CQ2/CQ4 候选，按教师 token KL 或音频特征余弦距离搜索，不依赖官方 SDK。下文第 4 节保留有标签的 `smart_home` 基线。
+**没有任务标签？** 见 [三模态无标签 MPQ 搜索](CACTUS_MPQ.md)：用主权重生成 CQ2/CQ4 候选，按教师 token KL 或音频/图像特征余弦距离搜索，不依赖官方 SDK。其他 MiCo 模型可直接使用 [通用 MiCoEval 目标](MPQ_DISTILL.md)。下文第 4 节保留有标签的 `smart_home` 基线。
 
 ## 1. 准备一次，离线复用
 
@@ -28,7 +28,7 @@ python -m mico_cactus inspect data/cactus/whistle.cact
 python -m mico_cactus inspect data/cactus/mirage.cact
 ```
 
-只有 `fetch` 联网。也可只取 `needle3`、`whistle`、`mirage` 或 `engine`。`all` 不包含可选的 `needle3-master` 和 `whistle-master`，须单独获取。`--cache DIR` 放在子命令**之前**，自定义目录内放三份 `.cact` 和 `libcactus.so`，主权重放在其 `checkpoints/` 下。默认 Needle 路径与原生测试和 C 项目共用。未校验的下载不进入缓存；若已有文件损坏，先另存排查，工具不会静默覆盖。不要提交权重、SDK、ELF 或生成的测试数据。
+只有 `fetch` 联网。也可只取 `needle3`、`whistle`、`mirage` 或 `engine`。`all` 不包含可选的 `needle3-master`、`whistle-master` 和 `mirage-master`，须单独获取。`--cache DIR` 放在子命令**之前**，自定义目录内放三份 `.cact` 和 `libcactus.so`；按上游目录布局，前两个主权重放在 `checkpoints/` 下，`mirage.safetensors` 放在缓存根目录。默认 Needle 路径与原生测试和 C 项目共用。未校验的下载不进入缓存；若已有文件损坏，先另存排查，工具不会静默覆盖。不要提交权重、SDK、ELF 或生成的测试数据。
 
 [资源清单](../mico_cactus/artifacts.py) 固定模型 revision、长度和 SHA-256；引擎按 [4.2.2 manifest](https://huggingface.co/Cactus-Compute/cactus/blob/7a7cdaecce37d83bea9060a1b8be81daba02c00c/releases/4.2.2/manifest.json) 校验 wheel，再校验解出的动态库。[上游下载器](https://github.com/cactus-compute/cactus/blob/6712734e596a82a10ce8ad83624bbae5b4966308/cactus/agent/fetch.py) 是版本依据。上游代码、引擎与基座权重标为 Apache-2.0，再分发时分别核对许可证和声明。`inspect` 是结构检查，不是来源认证；自定义归档必须来自可信来源。
 
@@ -54,6 +54,27 @@ python examples/cactus_smoke.py --sdk-python "$SDK"
 该命令会复跑官方 `smart_home` 的 32 个输入，合成 5 段英语和 1 段静音，再绘制 6 张几何图。示例将第一段转写和限定颜色选项组成开灯请求，校验提议为 `set_lights(room="kitchen", on=true, color="red")`。这验证接口与数据流，不是 ASR 或视觉基准。未提供资源时直接报错，不会以跳过冒充通过。
 
 ## 3. 原生 PyTorch 推理
+
+### Mirage
+
+```sh
+python examples/cactus_calibration.py output/vision-demo --images  # 需要 Pillow >= 10.1，目录须为新目录
+python -m mico_cactus mirage describe output/vision-demo/calibration-0.png --language en
+python -m mico_cactus mirage detect output/vision-demo/calibration-0.png --masks
+python -m mico_cactus mirage ocr output/vision-demo/calibration-5.png
+python -m mico_cactus mirage embed output/vision-demo/holdout-0.png
+```
+
+四个子命令都接受 `--archive PATH` 指向自己生成的可信归档。输入由 Pillow 解码并应用 EXIF 朝向。图像左上对齐到 512×512，右侧/底部填充 128；有效宽高按 32 像素的 patch 对齐。`image_size`、`extent` 分别为原图和有效画布的 `[高,宽]`。参考[官方视觉结构](https://cactuscompute.com/blog/structured-perception)与[固定版本的模型代码](https://github.com/cactus-compute/cactus/blob/6712734e596a82a10ce8ad83624bbae5b4966308/cactus/model/mirage.py)。
+
+- `embed`：16 个卷积块、12 个二维 RoPE 注意力块和跨层特征融合后，取去掉寄存器和填充的 `[有效网格数,512]`，按行排列，未加解码器 PE。可用 `MirageEncoder.from_archive(a).eval()(*load_image(path))` 直接取 Tensor。
+- `detect`：保留两个类别的局部峰值，阈值 0.3，至多 64 个物体和 32 个文字区域。`objects` / `regions` 是**候选列表**，不是 SDK 语义筛选后的列表；`bbox` 为原图横纵轴各自归一化至 0..1000 的 `[左,上,右,下]`。`score` 是检测分数，不是文字或名称的置信度。加 `--masks` 可取[实例掩码](https://cactuscompute.com/blog/instance-segmentation)，按原图尺寸逐个产生二值图。`mask.size` 为 `[高,宽]`，`counts` 是从背景开始的列主序游程长度，首像素为前景时首项为 0。
+- `ocr`：按原图整数框裁剪文字区域，返回 `regions[].string`。独立的 [CTC 读头](https://cactuscompute.com/blog/ocr-decoding) 使用 306 个拉丁字符及符号和空白类。缩到高 48，按宽 320、步长 224 做重叠窗口，拼接有效帧后才合并重复字符。退化框为空串，超长条带（缩放后宽度 > 65,536）报错。这是本地资源限制。可用 `MirageReader.from_archive(a).eval().read(rgb, bbox)` 单测给定框。
+- `describe`：生成 `description`，同时返回两类候选和 OCR，可选 `--masks`。`S`、`E`、`T`、`R`、`V` 分别标识场景、实体、文字、关系、事件。`<det:0>` 指 `objects[0]`，`<reg:0>` 指 `regions[0]`。OCR 和掩码不是语言解码器的输入。默认 `--max-new 256` 包括正文前的模型标记及 EOS，输出移除前置推理段；如果预算在此段耗尽，正文为空且 `truncated=true`。建议先使用 `en`。归档有 `en/es/fr/pt/de/it/nl/pl/ru/ar/zh` 11 种标签，不保证模型会遵循标签，尤其中文未作质量验证。**原生输出不是 SDK 的完整 JSON 协议**；需要表单约束、`extract`、多边形或官方过滤规则时仍用 `run mirage`。
+
+**数值范围**：视觉主干、掩码和 OCR 使用反量化后的 FP32 运算，只有解码器模拟 A8/KV8。没有宣称与整数引擎逐元素一致。实测发布包在 12 张示例合成图上，SDK 输出的 14 个物体都能一对一匹配到原生候选（逐框最大坐标差 1/1000），原生另有 3 个候选。匹配掩码的原图平均 IoU 为 0.99947。两张 scikit-learn 自带照片 `china.jpg` 和 `flower.jpg` 上 19 个 SDK 物体也都能匹配，另有 5 个原生候选，平均掩码 IoU 为 0.99923。按 SDK 顺序选择同类剩余候选中坐标最大绝对差最小的一项，差超过 5/1000 不算匹配。12 张合成图的首个生成实体名与 SDK 首个物体名有 11/12 相同；照片 `china.jpg` 在 256 token 处截断。
+
+使用 **SDK 提供的整数文字框** 单独复核读头时，38 张合成图共 245 个区域的字符串都与 SDK 相同（含 50 个跨窗区域）。**整链结果不同**：上述 12 张图的 7 个 SDK 文字框中，原生候选匹配到 6 个，对应字符串均一致；漏掉了 `OPEN`，而 `HELLO` 两边都只识别了 `O`。这些数字衡量实现一致性，不是真实 OCR、分割或描述准确率。
 
 ### Whistle
 
@@ -139,7 +160,7 @@ python -m mico_cactus search --depth 8 --budget-bytes 16777216 \
 ## 5. Host C 与回归
 
 ```sh
-python -m pytest -q tests/test_needle_*.py tests/test_cactus_*.py tests/test_whistle_*.py
+python -m pytest -q tests/test_needle_*.py tests/test_cactus_*.py tests/test_whistle_*.py tests/test_mirage_*.py tests/test_mico_distill.py
 python examples/needle_gen_cq_golden.py
 python examples/needle_make_fixture.py
 python examples/needle_make_fixture.py --windowed

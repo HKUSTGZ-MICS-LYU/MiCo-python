@@ -1,11 +1,11 @@
-"""Cactus 4 archive index and Needle 3 / Whistle readers and writer.
+"""Cactus 4 archive index and Needle 3 / Whistle / Mirage readers and writer.
 
 The directory inside a ``.cact`` file is positional and nameless: 44 bytes per
 record carrying dtype, shape, offset, size, group and bits, and nothing that
 says which weight it is.  That makes perceptually plausible reads silently
 wrong, so this module derives the name of every record from the fixed emission
-order in ``cactus/model/export.py`` and asserts the resulting dtype/shape
-pattern against the archive.
+order and asserts the resulting dtype/shape pattern against the archive. The
+Mirage vision tail was matched against the pinned FP32 training checkpoint.
 
 Layout (little-endian throughout)::
 
@@ -48,6 +48,7 @@ __all__ = [
     "CactTensor",
     "CactArchive",
     "WhistleArchive",
+    "MirageArchive",
     "CactIndex",
     "read_header",
     "read_directory",
@@ -371,37 +372,44 @@ def _decoder_layout(cfg: CactConfig):
     yield 'final_norm', FP16, (d,)
 
 
-def _whistle_layout(cfg, manifest):
-    """Audio v1 extension in upstream audio_tensors order. Cross K/V use all heads."""
-    _, _, text, layers, lanes, kernel, stem, stages, mels, _, fft, win, hop = map(int, manifest)
-    if (text >= cfg.vocab_size or not kernel % 2 or stages > 16 or not hop <= win <= fft
-            or cfg.hada_n != 1 << (cfg.d_model - 1).bit_length()):
-        raise ValueError('invalid Whistle manifest or decoder dimensions')
+def _projections(cfg, p, kv):
     d, h, v = cfg.d_model, cfg.qk_head_dim, cfg.v_head_dim
+    yield p + 'q_proj', CQ, (cfg.num_heads * h, d)
+    yield p + 'k_proj', CQ, (kv * h, d)
+    yield p + 'v_proj', CQ, (kv * v, d)
+    yield p + 'gate_proj', CQ, (cfg.num_heads * v, d)
+    yield p + 'out_proj', CQ, (d, cfg.num_heads * v)
 
-    def projections(p, kv):
-        yield p + 'q_proj', CQ, (cfg.num_heads * h, d)
-        yield p + 'k_proj', CQ, (kv * h, d)
-        yield p + 'v_proj', CQ, (kv * v, d)
-        yield p + 'gate_proj', CQ, (cfg.num_heads * v, d)
-        yield p + 'out_proj', CQ, (d, cfg.num_heads * v)
 
-    yield 'audio.manifest', FP32, (13,)
+def _cross_layout(cfg):
+    """Whistle and Mirage cross K/V use all heads, unlike decoder self-attention."""
+    d, h = cfg.d_model, cfg.qk_head_dim
     for i in range(cfg.num_layers):
         p = f'layer{i:02d}.'
         yield p + 'cross_norm', FP16, (d,)
-        yield from projections(p + 'cross.', cfg.num_heads)
+        yield from _projections(cfg, p + 'cross.', cfg.num_heads)
         yield p + 'cross_q_norm', FP16, (h,)
         yield p + 'cross_k_norm', FP16, (h,)
         yield p + 'post_cross_norm', FP16, (d,)
         yield p + 'cross_gate', FP16, (1,)
     yield 'pe_gate', FP16, (1,)
+
+
+def _whistle_layout(cfg, manifest):
+    """Audio v1 extension in upstream audio_tensors order."""
+    _, _, text, layers, lanes, kernel, stem, stages, mels, _, fft, win, hop = map(int, manifest)
+    if (text >= cfg.vocab_size or not kernel % 2 or stages > 16 or not hop <= win <= fft
+            or cfg.hada_n != 1 << (cfg.d_model - 1).bit_length()):
+        raise ValueError('invalid Whistle manifest or decoder dimensions')
+    d, h = cfg.d_model, cfg.qk_head_dim
+    yield 'audio.manifest', FP32, (13,)
+    yield from _cross_layout(cfg)
     for i in range(layers):
         p = f'encoder{i:02d}.'
         for key in ('pre_hada_norm_0', 'ZCRMSNorm_0', 'post_attn_norm',
                     'conv_norm', 'conv_out_norm', 'pre_hada_norm'):
             yield p + key, FP16, (d,)
-        yield from projections(p, cfg.num_kv_heads)
+        yield from _projections(cfg, p, cfg.num_kv_heads)
         yield p + 'q_norm', FP16, (h,)
         yield p + 'k_norm', FP16, (h,)
         yield p + 'attn_gate', FP16, (1,)
@@ -418,6 +426,103 @@ def _whistle_layout(cfg, manifest):
         yield f'stem.pw_{i}', CQ, (stem, stem)
     yield 'stem.out', CQ, (d, stem * ((mels + (1 << stages) - 1) >> stages))
     yield 'mel', FP32, (fft // 2 + 1, mels)
+
+
+# Only this vision revision has an independently verified physical name map.
+# Includes the dense mask branches and CTC reader absent from the JAX forward.
+_MIRAGE_MANIFEST = (4721, 8192, 512, 5, 32, 64, 128, 256, 512, 0, 16, 65, 3,
+                    12, 4, 1, 32, 64, 10000, 11, 64, 32, 8, 128, 384, 8, 48,
+                    320, 306, 4, 4, 1, 1, 1, 1, 1)
+
+
+def _mirage_layout(cfg, manifest):
+    """Keep the checkpoint key for visual tensors. Only CQ kernels transpose."""
+    if (tuple(manifest) != _MIRAGE_MANIFEST or cfg.vocab_size != 8192 + 11 + 64 + 32
+            or cfg.out_vocab != cfg.vocab_size or cfg.d_model != 512 or cfg.num_layers != 8
+            or cfg.qkv_conv_taps != 3 or cfg.hada_n != 512 or cfg.max_seq_len != 1536):
+        raise ValueError('unsupported Mirage manifest or decoder geometry')
+    yield 'vision.manifest', FP32, (36,)
+    yield from _cross_layout(cfg)
+    d = cfg.d_model
+    yield 'stem/w0', FP16, (27, 32)
+    yield 'stem/norm_0/scale', FP16, (32,)
+    for i, channels in enumerate((32, 64, 128, 256), 1):
+        yield f'stem/dw_{i}', FP16, (9, channels)
+        yield f'stem/pw_{i}/kernel', FP16, (channels, 2 * channels)
+        yield f'stem/norm_{i}/scale', FP16, (2 * channels,)
+
+    def hconv(p):
+        yield p + 'hconv_norm/scale', FP16, (d,)
+        yield p + 'hconv/gate_conv', FP16, (d, 65)
+        yield p + 'hconv/gate_bias', FP16, (d,)
+        yield p + 'hconv/value_conv', FP16, (d, 65)
+        yield p + 'hconv/out_conv', FP16, (d, 65)
+
+    for i in range(16):
+        p = f'body_{i}/'
+        yield p + 'mix_norm/scale', FP16, (d,)
+        for key in ('value', 'gate'):
+            yield p + 'mix/dw_' + key, FP16, (9, d)
+            yield p + 'mix/b_' + key, FP16, (d,)
+        yield p + 'mix/dw_down', FP16, (9, d)
+        yield from hconv(p)
+        yield p + 'grn/gamma', FP16, (d,)
+        yield p + 'grn/beta', FP16, (d,)
+    for i in range(12):
+        p = f'top_{i}/'
+        yield p + 'attn_norm/scale', FP16, (d,)
+        for key, width in (('q', 128), ('k', 32), ('v', 64), ('gate', 256)):
+            yield p + f'self_attn/{key}_proj/kernel', CQ, (width, d)
+        yield p + 'self_attn/out_proj/kernel', CQ, (d, 256)
+        yield p + 'self_attn/q_norm/scale', FP16, (32,)
+        yield p + 'self_attn/k_norm/scale', FP16, (32,)
+        yield p + 'post_attn_norm/scale', FP16, (d,)
+        yield p + 'attn_gate', FP16, (1,)
+        yield from hconv(p)
+    yield 'enc_norm/scale', FP16, (d,)
+    yield 'registers', FP16, (4, d)
+    for i in range(12):
+        yield f'level_norm_{i}/scale', FP16, (d,)
+    yield 'level_gates', FP16, (12, d)
+
+    def block(norm, dw, pw):
+        yield f'dense/{norm}/scale', FP16, (128,)
+        yield f'dense/{dw}', FP16, (9, 128)
+        yield f'dense/{pw}/kernel', FP16, (128, 128)
+
+    for key, width in (('coarse', d), ('fine', 128), ('mid', 256)):
+        yield f'dense/{key}/kernel', FP16, (width, 128)
+    yield from block('neck_norm', 'neck_dw', 'neck_pw')
+    for i in range(3):
+        yield from block(f'block_norm_{i}', f'dw_{i}', f'pw_{i}')
+    yield 'dense/final_norm/scale', FP16, (128,)
+    yield 'dense/out/kernel', FP32, (128, 10)
+    yield 'dense/bias', FP32, (10,)
+    yield 'dense/edge/kernel', FP16, (64, 128)
+    for key, output in (('proto', 'protos'), ('coef', 'coef')):
+        for i in range(2):
+            yield from block(f'{key}_norm_{i}', f'{key}_dw_{i}', f'{key}_pw_{i}')
+        yield f'dense/{key}_final_norm/scale', FP16, (128,)
+        yield f'dense/{output}/kernel', FP32, (128, 32)
+    yield 'slot_proj/kernel', FP16, (192, d)
+    yield 'slot_norm/scale', FP16, (d,)
+    yield 'slot_pool/kernel', CQ, (d, d)
+
+    yield 'reader/w0', FP16, (27, 32)
+    yield 'reader/stage_norm_0/scale', FP16, (32,)
+    for i, (src, dst) in enumerate(((32, 64), (64, 128), (128, 384))):
+        yield f'reader/dw_{i}', FP16, (9, src)
+        yield f'reader/pw_{i}/kernel', CQ, (dst, src)
+        yield f'reader/stage_norm_{i+1}/scale', FP16, (dst,)
+    for i in range(4):
+        yield f'reader/norm_{i}/scale', FP16, (384,)
+        yield f'reader/mix_{i}', FP16, (5, 384)
+        yield f'reader/up_{i}/kernel', CQ, (768, 384)
+        yield f'reader/down_{i}/kernel', CQ, (384, 384)
+    yield 'reader/final_norm/scale', FP16, (384,)
+    yield 'reader/out/kernel', CQ, (307, 384)
+    yield 'reader/out/bias', FP32, (307,)
+    yield 'reader/alphabet', FP32, (306,)
 
 
 def tensor_names(config: CactConfig, head_codes=(2,), has_tokenizer: bool = True) -> list:
@@ -583,18 +688,13 @@ class CactIndex:
                 for i, (_, dtype, shape) in enumerate(_whistle_layout(cfg, m), start=t):
                     self._expect(i, dtype, shape)
                 self.family = 'whistle'
-            elif len(m) == 36 and m[:3] == (4721, 8192, 512):
-                # Only the pinned vision tail is recognized. Its contents are
-                # deliberately left opaque; no editing of the encoder or OCR.
-                if len(rr) != t + 1 + 10 * cfg.num_layers + 1 + 486 + 1:
+            elif len(m) == 36 and m[0] == 4721:
+                vision = list(_mirage_layout(cfg, m))
+                if len(rr) != t + len(vision) + 1:
                     raise ValueError('unexpected Mirage encoder length')
-                self._expect(-2, FP32, (306,))
+                for i, (_, dtype, shape) in enumerate(vision, start=t):
+                    self._expect(i, dtype, shape)
                 self.family = 'mirage'
-            if self.family == 'mirage':
-                for layer in range(cfg.num_layers):
-                    start = t + 1 + layer * 10
-                    self._expect(start, FP16, (cfg.d_model,))
-                    self._expect(start + 1, CQ, (cfg.num_heads * cfg.qk_head_dim, cfg.d_model))
 
     def _check_tokenizer(self, src):
         """Validate the Cactus RAW BPE stream, not a SentencePiece protobuf."""
@@ -759,6 +859,16 @@ class WhistleArchive(_NamedArchive):
 
     def _extension_types(self):
         for name, dtype, _ in _whistle_layout(self.config, self.manifest):
+            yield name, dtype
+
+
+class MirageArchive(_NamedArchive):
+    """Vision weights, including the mask and OCR records retained on export."""
+
+    family = 'mirage'
+
+    def _extension_types(self):
+        for name, dtype, _ in _mirage_layout(self.config, self.manifest):
             yield name, dtype
 
 

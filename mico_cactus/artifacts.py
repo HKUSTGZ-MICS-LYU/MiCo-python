@@ -61,6 +61,9 @@ PINS.update({
     'whistle-master': Artifact('whistle', PINS['whistle'].revision,
                                'checkpoints/whistle.safetensors', 220618620,
                                '5fd58c246f522ecee2b568b306598a3befdc274c225e3a7376abce277ab3d107'),
+    'mirage-master': Artifact('mirage', PINS['mirage'].revision,
+                              'mirage.safetensors', 216370504,
+                              '6ba97c5c1bef661c9b0c80782135682b38b4312fb33e0b645c93c10604bb16cd'),
 })
 
 

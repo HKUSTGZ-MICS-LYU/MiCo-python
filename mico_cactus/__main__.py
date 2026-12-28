@@ -1,4 +1,4 @@
-"""Pinned Cactus artifacts, official tasks and native Needle / Whistle inference and search."""
+"""Pinned Cactus artifacts, official tasks and native Needle / Whistle / Mirage inference and search."""
 
 import argparse
 import json
@@ -44,22 +44,30 @@ def _parser():
     p.add_argument('--archive', type=Path)
     p.add_argument('--language', help='optional forced language code for transcription')
     p.add_argument('--max-new', type=int, default=64)
+    p = commands.add_parser('mirage', help='native PyTorch image features, boxes, OCR or compact description')
+    p.add_argument('task', choices=('embed', 'detect', 'ocr', 'describe'))
+    p.add_argument('image', type=Path, help='local image readable by Pillow')
+    p.add_argument('--archive', type=Path)
+    p.add_argument('--language', help='description language tag (default: en)')
+    p.add_argument('--max-new', type=int, help='description token budget (default: 256)')
+    p.add_argument('--masks', action='store_true', help='include full-size column-major RLE with detect or describe')
     p = commands.add_parser('slice', help='export a smaller Needle depth rung')
     p.add_argument('--archive', type=Path)
     p.add_argument('--depth', type=int, required=True)
     p.add_argument('--out', type=Path, required=True)
     p = commands.add_parser('search', help='CQ2/CQ4 MPQ with task labels or a frozen teacher')
-    p.add_argument('--family', choices=('needle3', 'whistle'), default='needle3')
+    p.add_argument('--family', choices=TASKS, default='needle3')
     p.add_argument('--depth', type=int, help='Needle only; default: full decoder')
     p.add_argument('--objective', choices=('accuracy', 'kl', 'cosine'), default='accuracy',
-                   help='SDK smart-home accuracy, native token KL or Whistle feature cosine')
+                   help='SDK smart-home accuracy, native token KL or audio/image feature cosine')
     p.add_argument('--master', action='store_true', help='quantize from the verified safetensors checkpoint')
     p.add_argument('--teacher', choices=('release', 'master'), default='release',
                    help='full-depth teacher; master requires --master')
-    p.add_argument('--calibration', type=Path, help='unlabeled JSONL: text / tokens for Needle, audio for Whistle')
+    p.add_argument('--calibration', type=Path, help='unlabeled JSONL: text / tokens, audio, or image')
     p.add_argument('--holdout', type=Path, help='disjoint unlabeled JSONL, evaluated only after selection')
     p.add_argument('--temperature', type=float, default=1., help='positive KL softmax temperature')
-    p.add_argument('--max-new', type=int, help='teacher rollout cap: Needle default 0 scores input prefixes; Whistle 64')
+    p.add_argument('--max-new', type=int, help='teacher cap: Needle 0 scores inputs; Whistle 64, Mirage 128')
+    p.add_argument('--language', help='language prompt for Mirage KL only (default: en)')
     p.add_argument('--budget-bytes', type=int, required=True)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--sdk-python', default=sys.executable, help='Python with cactus-compute==4.4.0')
@@ -133,11 +141,19 @@ def _execute(args):
                              max_new=args.max_new)
         return dict(family='whistle', backend='mico-torch/A8/KV8', task=args.task,
                     sha256=file_sha256(src), result=result)
+    if args.action == 'mirage':
+        from MiCoCact import MirageArchive
+        from .vision import run_mirage
+        src = args.archive or verify('mirage', args.cache)
+        result = run_mirage(MirageArchive(src), args.image, task=args.task, language=args.language,
+                            max_new=args.max_new, masks=args.masks)
+        return dict(family='mirage', backend='mico-torch', task=args.task,
+                    sha256=file_sha256(src), result=result)
     if args.action == 'search':
         from .evaluate import search_cq
         if args.objective == 'accuracy':
             if args.family != 'needle3':
-                raise ValueError('Whistle search requires --objective kl or cosine')
+                raise ValueError(f'{args.family.title()} search requires --objective kl or cosine')
             check_host()
             verify('engine', args.cache)
         checkpoint = verify(args.family + '-master', args.cache) if args.master else None
@@ -146,7 +162,7 @@ def _execute(args):
                          n_inits=args.inits, n_iter=args.iterations, seed=args.seed,
                          checkpoint=checkpoint, objective=args.objective, teacher=args.teacher,
                          calibration=args.calibration, holdout=args.holdout,
-                         temperature=args.temperature, max_new=args.max_new)
+                         temperature=args.temperature, max_new=args.max_new, language=args.language)
     src = args.archive or verify('needle3', args.cache)
     if args.action == 'needle':
         return _native(src, args.tokens, args.max_new)

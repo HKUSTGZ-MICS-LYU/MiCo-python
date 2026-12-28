@@ -6,22 +6,24 @@ import re
 
 import numpy as np
 
-from MiCoCact import CQ, CactArchive, WhistleArchive, cq_tensor, write_cact
+from MiCoCact import CQ, CactArchive, MirageArchive, WhistleArchive, cq_tensor, write_cact
 from MiCoCQ import codebooks_blob
 from .tokenizer import RawTokenizer
 
 
-def _projection(handle, name, cfg, manifest):
-    """Map one physical Whistle CQ matrix to its training layout (in, out)."""
+def _projection(handle, name, cfg, manifest, family):
+    """Map a physical CQ record to its unstacked FP32 training matrix."""
     def get(key):
         if key not in handle.keys():
-            raise ValueError(f'missing Whistle master parameter: {key}')
+            raise ValueError(f'missing {family} master parameter: {key}')
         if handle.get_slice(key).get_dtype() != 'F32':
-            raise ValueError(f'expected FP32 Whistle parameter: {key}')
+            raise ValueError(f'expected FP32 {family} parameter: {key}')
         return handle.get_tensor(key)
 
     if name == 'embedding':
         return get('embedding/embedding')
+    if name.endswith('/kernel'):  # Mirage vision, slot pooling and OCR: no layer stacking
+        return get(name).T
     if name.startswith('stem.'):
         return get(name.replace('.', '/') + '/kernel').T
     if match := re.fullmatch(r'engram(\d+)\.(tables|key_proj|value_proj)', name):
@@ -48,15 +50,11 @@ def _projection(handle, name, cfg, manifest):
         if matrices.ndim != 3 or len(matrices) != (int(manifest[3]) if section == 'encoder' else cfg.num_layers):
             raise ValueError(f'invalid {name} layer dimensions')
         return matrices[int(match[2])].T
-    raise ValueError(f'unknown Whistle CQ tensor {name}')
+    raise ValueError(f'unknown {family} CQ tensor {name}')
 
 
-class WhistleMaster(WhistleArchive):
-    """Override only CQ weights with the pinned FP32 QAPT checkpoint.
-
-    Retain the exact deployed FP16/FP32 records, mel bank and tokenizer. The
-    training file has no format_version field, unlike Needle's checkpoint.
-    """
+class _MultimodalMaster:
+    """Overlay the archive's CQ matrices only; keep deployed floats and tokenizer."""
 
     def __init__(self, source, checkpoint):
         from safetensors import safe_open
@@ -64,25 +62,29 @@ class WhistleMaster(WhistleArchive):
         super().__init__(source)
         self.matrices = {}
         c = self.config
+        family = self.family.title()
         tokenizer = RawTokenizer(self.blob('tokenizer'))
-        if len(tokenizer.pieces) != c.vocab_size:
-            raise ValueError('Whistle master requires a complete text and language vocabulary')
+        # Mirage's visual reference IDs are embedding rows, not BPE pieces.
+        references = sum(self.manifest[20:22]) if self.family == 'mirage' else 0
+        if len(tokenizer.pieces) + references != c.vocab_size:
+            raise ValueError(f'{family} master requires a complete text and language vocabulary')
         expected = dict(dim=c.d_model, kv_heads=c.num_kv_heads, qk_dim=c.qk_head_dim,
                         v_dim=c.v_head_dim, dec_layers=c.num_layers, taps=c.qkv_conv_taps,
                         lanes=c.mhc_lanes, sites=list(c.engram_sites), orders=list(c.engram_orders),
                         slots=c.engram_slots, hashes=c.engram_heads, rope=c.rope_theta,
                         max_tokens=c.max_seq_len, pad=tokenizer.pad, eos=tokenizer.eos, bos=tokenizer.bos)
-        expected.update(zip(('text', 'enc_layers', 'enc_lanes', 'conv_kernel', 'stem', 'stem_stages',
-                             'mels', 'rate', 'fft', 'win', 'hop'), self.manifest[2:], strict=True))
+        expected.update(self._encoder_config())
         with safe_open(str(checkpoint), framework='pt', device='cpu') as handle:
-            config = json.loads((handle.metadata() or {}).get('config', '{}'))
-            if not isinstance(config, dict) or any(config.get(k) != v for k, v in expected.items()):
-                raise ValueError('Whistle master config does not match the archive')
+            metadata = handle.metadata() or {}
+            config = json.loads(metadata.get('config', '{}'))
+            if (self.family == 'mirage' and metadata.get('format') != self.family
+                    or not isinstance(config, dict) or any(config.get(k) != v for k, v in expected.items())):
+                raise ValueError(f'{family} master config does not match the archive')
             for name, record in zip(self.names, self.records):
                 if record['dtype'] == CQ:
-                    matrix = _projection(handle, name, c, self.manifest).numpy()
+                    matrix = _projection(handle, name, c, self.manifest, family).numpy()
                     if matrix.shape != record['shape'] or not np.isfinite(matrix).all():
-                        raise ValueError(f'invalid Whistle master tensor {name}')
+                        raise ValueError(f'invalid {family} master tensor {name}')
                     # As in the Needle exporter, group contiguous output rows.
                     # A strided transposed view can change BLAS rounding at CQ boundaries.
                     self.matrices[name] = np.ascontiguousarray(matrix)
@@ -91,6 +93,23 @@ class WhistleMaster(WhistleArchive):
         if name in self.matrices:
             return self.matrices[name]
         return super().f32(name)
+
+
+class WhistleMaster(_MultimodalMaster, WhistleArchive):
+    def _encoder_config(self):
+        return dict(zip(('text', 'enc_layers', 'enc_lanes', 'conv_kernel', 'stem', 'stem_stages',
+                         'mels', 'rate', 'fft', 'win', 'hop'), self.manifest[2:], strict=True))
+
+
+class MirageMaster(_MultimodalMaster, MirageArchive):
+    def _encoder_config(self):
+        m = self.manifest
+        return dict(text=m[1], canvas=m[2], stem=list(m[4:9]), body_layers=m[10], hconv_kernel=m[11],
+                    mix_kernel=m[12], attn_layers=m[13], attn_heads=m[14], attn_kv_heads=m[15],
+                    attn_qk_dim=m[16], attn_v_dim=m[17], enc_rope=m[18], detections=m[20],
+                    regions=m[21], stride=m[22], dense_dim=m[23], reader_dim=m[24], reads=m[25],
+                    read_width=m[27], reader_blocks=m[29], registers=m[30], pooled_slots=True,
+                    grn=True, neck=True, level_memory=True, conv_norm=True)
 
 
 class VariantBank:
@@ -140,7 +159,7 @@ class VariantBank:
     def export(self, path, bits):
         a = self.archive
         tensors = [self.fixed[n] if n in self.fixed else self.choices[n, bits[n]] for n in a.names]
-        # Whistle stores a zero in this header slot; the loader expands it for inference.
+        # Multimodal archives store a zero here; the loader expands it for inference.
         cfg = replace(a.config, out_vocab=a.header['out_vocab'])
         write_cact(path, cfg, tensors, codebooks=a.codebooks)
         candidate = type(a)(path)

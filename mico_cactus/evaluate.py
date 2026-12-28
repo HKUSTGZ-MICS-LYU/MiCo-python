@@ -74,19 +74,21 @@ def search_needle(source, out, *, depth, budget, sdk_python, cache,
 def search_cq(source, out, *, family, budget, depth=None, objective='accuracy',
               checkpoint=None, teacher='release', calibration=None, holdout=None,
               temperature=1., max_new=None, n_inits=3, n_iter=5, seed=0,
-              sdk_python=sys.executable, cache=DEFAULT_CACHE):
+              sdk_python=sys.executable, cache=DEFAULT_CACHE, language=None):
     """Search an exact file budget. Holdout scores are computed only for the winner."""
-    from MiCoCact import CactArchive, WhistleArchive, slice_archive
-    from .policy import CactusEvaluator, NeedlePolicy, WhistlePolicy
-    from .variants import VariantBank, WhistleMaster
+    from MiCoCact import CactArchive, MirageArchive, WhistleArchive, slice_archive
+    from .policy import CactusEvaluator, MiragePolicy, NeedlePolicy, WhistlePolicy
+    from .variants import MirageMaster, VariantBank, WhistleMaster
 
     out = Path(out)
     if out.exists():
         raise FileExistsError(f'output already exists: {out}')
-    if family not in ('needle3', 'whistle') or objective not in ('accuracy', 'kl', 'cosine'):
+    if family not in ('needle3', 'whistle', 'mirage') or objective not in ('accuracy', 'kl', 'cosine'):
         raise ValueError('unsupported family or search objective')
     if n_inits < 1 or n_iter < 0:
         raise ValueError('n_inits must be positive and n_iter nonnegative')
+    if language is not None and (family, objective) != ('mirage', 'kl'):
+        raise ValueError('language prompts apply only to Mirage KL')
     task = objective == 'accuracy'
     if task and (family != 'needle3' or calibration or holdout or max_new is not None
                  or teacher != 'release' or temperature != 1.):
@@ -95,8 +97,8 @@ def search_cq(source, out, *, family, budget, depth=None, objective='accuracy',
         raise ValueError('unlabeled search requires --calibration <inputs.jsonl>')
     if teacher not in ('release', 'master') or (teacher == 'master' and checkpoint is None):
         raise ValueError('use --master with --teacher master')
-    if family == 'whistle' and depth is not None:
-        raise ValueError('Whistle search keeps encoder and decoder depth fixed; omit --depth')
+    if family != 'needle3' and depth is not None:
+        raise ValueError(f'{family.title()} search keeps encoder and decoder depth fixed; omit --depth')
     if family == 'needle3' and objective == 'cosine':
         raise ValueError('use kl for Needle token distributions')
     out.parent.mkdir(exist_ok=True, parents=True)
@@ -109,8 +111,12 @@ def search_cq(source, out, *, family, budget, depth=None, objective='accuracy',
             archive = CactArchive(workdir / 'rung.cact')
             policy = NeedlePolicy(archive, freeze_head=not task)
         else:
-            full = archive = WhistleArchive(source)
-            policy = WhistlePolicy(archive, encoder_only=objective == 'cosine')
+            archive_cls, policy_cls, master_cls = {
+                'whistle': (WhistleArchive, WhistlePolicy, WhistleMaster),
+                'mirage': (MirageArchive, MiragePolicy, MirageMaster),
+            }[family]
+            full = archive = archive_cls(source)
+            policy = policy_cls(archive, encoder_only=objective == 'cosine')
             depth = archive.config.num_layers
             info = {'kept_layers': list(range(depth))}
         minimum = policy.size([2] * len(policy.knobs))
@@ -122,12 +128,12 @@ def search_cq(source, out, *, family, budget, depth=None, objective='accuracy',
                 from .master import load_master
                 master = load_master(checkpoint, full)
             else:
-                master = WhistleMaster(source, checkpoint)
+                master = master_cls(source, checkpoint)
         if not task:
             from .distill import Distillation
             distill = Distillation(full, objective, calibration, holdout=holdout,
                                    master_teacher=master if teacher == 'master' else None,
-                                   temperature=temperature, max_new=max_new)
+                                   temperature=temperature, max_new=max_new, language=language)
         variants = VariantBank(archive, policy, workdir, master=master, full=full)
         candidate = workdir / 'candidate.cact'
         trials = []
@@ -166,7 +172,10 @@ def search_cq(source, out, *, family, budget, depth=None, objective='accuracy',
                        'calibration_accuracy': value,
                        'holdout': _score_in_worker(sdk_python, cache, candidate, 'holdout')}
         else:
-            details = {'backend': 'mico-torch/A8/KV8', 'teacher': teacher,
+            backend = 'mico-torch/A8/KV8'
+            if family == 'mirage':
+                backend = 'mico-torch/vision-f32' + ('/decoder-A8-KV8' if objective == 'kl' else '')
+            details = {'backend': backend, 'teacher': teacher,
                        'calibration_loss': winner['loss'], **distill.metadata(),
                        'holdout': distill.score(student, 'holdout') if holdout else None}
         report = {'family': family, 'source_sha256': file_sha256(source),

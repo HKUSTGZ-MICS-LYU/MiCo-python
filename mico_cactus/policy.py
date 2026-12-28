@@ -8,7 +8,7 @@ import re
 from numbers import Integral
 from typing import Callable
 
-from MiCoCact import ALIGN, CQ, RAW, CactArchive, WhistleArchive
+from MiCoCact import ALIGN, CQ, RAW, CactArchive, MirageArchive, WhistleArchive
 from MiCoCQ import CQ_GROUP_SIZE, row_layout
 
 
@@ -146,6 +146,12 @@ class NeedlePolicy(_ArchivePolicy):
         super().__init__(archive, group)
 
 
+def _decoder_knob(name):
+    if match := re.fullmatch(r'layer(\d+)\.cross\.(?:[qkv]|gate|out)_proj', name):
+        return 'cross' + match[1]
+    return _knob(name)
+
+
 class WhistlePolicy(_ArchivePolicy):
     """Feature-only scoring cannot observe decoder or cross-attention changes."""
 
@@ -157,11 +163,23 @@ class WhistlePolicy(_ArchivePolicy):
                 return 'encoder_mhc'
             if match := re.fullmatch(r'(encoder\d+)\.(?:[qkv]_proj|gate_proj|out_proj|pw[12])', name):
                 return match[1]
-            if encoder_only:
+            return None if encoder_only else _decoder_knob(name)
+
+        super().__init__(archive, group)
+
+
+class MiragePolicy(_ArchivePolicy):
+    """Encoder cosine observes only the grid. OCR does not feed the decoder."""
+
+    def __init__(self, archive: MirageArchive, *, encoder_only=False):
+        def group(name):
+            if name.startswith('top_'):
+                return name.split('/')[0]
+            if encoder_only or name.startswith('reader/'):
                 return None
-            if match := re.fullmatch(r'layer(\d+)\.cross\.(?:[qkv]|gate|out)_proj', name):
-                return 'cross' + match[1]
-            return _knob(name)
+            if name == 'slot_pool/kernel':
+                return 'slot_pool'
+            return _decoder_knob(name)
 
         super().__init__(archive, group)
 
