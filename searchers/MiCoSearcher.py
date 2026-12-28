@@ -1,3 +1,5 @@
+from itertools import product
+
 import torch
 import torch.nn as nn
 
@@ -6,6 +8,7 @@ import numpy as np
 
 from matplotlib import pyplot as plt
 
+from MiCoDistill import DISTILL_OBJECTIVES
 from MiCoEval import MiCoEval
 from searchers.QSearcher import QSearcher
 from DimTransform import DimTransform
@@ -95,6 +98,8 @@ class MiCoSearcher(QSearcher):
         print("Searcher Input Dim:", self.dims)
         self.sampled_X = None
         self.sampled_y = None
+        self._distilling = False
+        self._distill_pool = None
 
         return
     
@@ -109,9 +114,21 @@ class MiCoSearcher(QSearcher):
         return self.evaluator.eval(scheme)
 
     def sample(self, n_samples: int):
+        if self._distill_pool is not None:
+            return self._distill_pool
         if self.sample_method == "random":
             return random_sample(n_samples, self.qtypes, self.dims)
         elif self.sample_method == "near-constr":
+            if self._distilling:
+                if self.constr_value is None:
+                    return random_sample(n_samples, self.qtypes, self.dims)
+                maximum = self.constr([max(self.qtypes)] * self.dims)
+                if maximum <= 0 or self.constr_value / maximum <= max(self.roi, self.max_roi):
+                    # The genetic sampler requires budget/max > ROI. Bias a
+                    # bounded random pool towards low bits for tighter budgets.
+                    X = np.random.choice(self.qtypes, (n_samples, self.dims))
+                    X[np.random.rand(*X.shape) < np.linspace(0, 1, n_samples)[:, None]] = min(self.qtypes)
+                    return X.tolist()
             # Extract High Quality Sampled Schemes
             new_X = np.array(self.sampled_X[self.n_inits:])
             new_Y = np.array(self.sampled_y[self.n_inits:])
@@ -130,6 +147,26 @@ class MiCoSearcher(QSearcher):
             raise ValueError(f"Sample method {self.sample_method} not supported.")
 
     def initial(self, n_samples: int):
+        if self._distilling:
+            choices = sorted(set(self.qtypes))
+            # Both grid and genetic sampling can exhaust their distinct points
+            # on small networks. Enumerate *schemes*, not expensive evaluations.
+            if len(choices) ** self.dims <= 4096:
+                pool = [list(x) for x in product(choices, repeat=self.dims)]
+                if self.constr_value is not None:
+                    pool = self.select(pool, self.constr_value)
+                if not pool:
+                    raise ValueError('No scheme fits the constraint')
+                self._distill_pool = pool
+                if len(pool) == 1:
+                    return pool[:]
+                middle = pool[1:-1]
+                np.random.shuffle(middle)
+                return [pool[-1], pool[0], *middle][:n_samples]
+            # With two choices the first grid point may equal the all-minimum
+            # start forever; a large number of starts can exhaust W/A pairs too.
+            if len(choices) == 2 or n_samples > 1 + self.dims // 2 * (len(choices) - 1) ** 2:
+                return random_sample_min_max(n_samples, choices, self.dims)
         if self.initial_method == "random":
             return random_sample_min_max(n_samples, self.qtypes, self.dims)
         elif self.initial_method == "orth":
@@ -180,11 +217,20 @@ class MiCoSearcher(QSearcher):
                constr_value = None):
 
         self.evaluator.set_eval(target)
+        self._distilling = target in DISTILL_OBJECTIVES
+        self._distill_pool = None
+        if self._distilling:
+            if self.n_inits < 1 or n_iter < 0 or not self.qtypes:
+                raise ValueError('expected positive n_inits, nonnegative n_iter and nonempty qtypes')
+            self.best_trace = []
+            self.constr_value = None
         if constr:
             self.evaluator.set_constraint(constr)
             self.constr_value = constr_value
         
         # Initialize the search space
+        final_x = None
+        final_y = None
         self.sampled_X = self.initial(self.n_inits)
         self.sampled_y = []
         for x in self.sampled_X:
@@ -192,17 +238,18 @@ class MiCoSearcher(QSearcher):
             y = self.eval(x)
             print("Initial Result:", y)
             self.sampled_y.append(y)
+            if self._distilling and (not constr or self.constr(x) <= constr_value):
+                if final_y is None or y > final_y:
+                    final_x, final_y = x, y
         self.sampled_y = np.array(self.sampled_y)
 
-        final_x = None
-        final_y = None
         for i in range(n_iter):
             
             self.roi = self.roi_start + (self.max_roi - self.roi_start) * (i / n_iter)
             print("ROI:", self.roi)
 
             X = []
-            if constr:
+            if constr and self._distill_pool is None:
                 timeout_count = 0
                 while len(X) == 0:
                     X = self.sample(self.NUM_SAMPLES)
@@ -213,6 +260,11 @@ class MiCoSearcher(QSearcher):
             else:
                 X = self.sample(self.NUM_SAMPLES)
 
+            if self._distilling:
+                seen = set(map(tuple, self.sampled_X))
+                X = [x for x in X if tuple(x) not in seen]
+                if not X:
+                    break
             best_x, pred_y = self.optimize(X)
             eval_y = self.eval(best_x)
             print("Actual Best Result:", eval_y)
@@ -225,6 +277,8 @@ class MiCoSearcher(QSearcher):
             
             self.best_trace.append(final_y)
 
+        if self._distilling and final_x is None:
+            raise ValueError('No evaluated scheme fits the constraint')
         print("Optimization Ends...")
         print("Best Scheme:", final_x)
         print("Best Result:", final_y)
