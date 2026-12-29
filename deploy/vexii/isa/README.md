@@ -1,7 +1,8 @@
 # Vexii RV32 ISA check (optional)
 
 Run the **original, unstripped** MiCo `TARGET=vexii LARGE_RAM=1 OPT=simd
-MARCH=rv32imafc_zifencei` ELF. This is a single-hart functional test, not RTL
+MARCH=rv32imafc_zifencei` ELF (default) or a `vexii_soc` VPU CFU ELF
+(explicit `CFU_VLEN=128` below). This is a single-hart functional test, not RTL
 or a cycle-accurate model. It does not patch the ELF, inject arguments, initialize
 `gp`, or replace inference with host code. Only run trusted project ELFs.
 
@@ -59,7 +60,7 @@ The wall deadline covers the host executable, not its first compilation.
 | 124 | Instruction budget (`[isa] LIMIT`) or wall timeout (`timeout:`). |
 
 Other nonzero host/tool errors are also failures. `pass` alone is insufficient:
-the target's `start.S` branches to `pass` even if `main` returns an error.
+the non-SoC `start.S` branches to `pass` even if `main` returns an error.
 `exit(n)` selects one of the two self-loops. Retain the ELF symbol table;
 stripped files are rejected, not matched by guessing addresses.
 
@@ -93,7 +94,48 @@ checks plus 131072 calls of 64 dots). One local run retired 67,241,984
 instructions in 0.217599 s (~309 MIPS). This is a tight-loop host throughput
 example, **not** model throughput, end-to-end time, or Vexii performance.
 
-## Scope
+## Optional MiCoSoc VPU CFU mode
+
+For SoC firmware built with `TARGET=vexii_soc OPT=cfu VLEN=128 SPRAM=1
+RAM_SIZE=256K SPARSE_RAM_SIZE=64M STACK_SIZE=512K HEAP_SIZE=0
+MARCH=rv32imafc_zifencei` and `-DUSE_GP`, opt in **per command**. Do not
+set `CFU_VLEN` for the default scalar SIMD tests. The instructions do not
+encode the VPU length. If the ELF supplies the absolute `__mico_cfu_vlen`
+symbol, a mismatch is rejected; for older builds verify the flags separately.
+
+```bash
+CFU_VLEN=128 "$RUNNER/check.sh" "$PWD"
+CFU_VLEN=128 MAX_INSNS=500000000000 TIMEOUT_SEC=5400 \
+    "$RUNNER/run.sh" /absolute/path/to/soc-cfu.elf \
+    >"$ISA_BUILD/soc.out" 2>"$ISA_BUILD/soc.isa.log"
+```
+
+This selects two disjoint RAM banks: 256 KiB at `0x80000000` and 64 MiB
+at `0x82000000`. The SoC UART accepts 32-bit writes at `0x10001000`; its
+status at `0x10001004` reports one TX slot. The simulated CLINT clock is the
+same as below. Scalar SIMD and its debug console are **not** available.
+
+The implemented path is the `MiCo_Q8_MatMul` override, not the BitNet CFU:
+enable with CSR `0xbc0` bit 31, custom-0 `funct7=0`, CONFIG (funct3 2,
+raw rs1/rs2 fields 8/8), LOAD (4, XPR address in rs1, raw bank 0 or 1 in
+rs2) and VDOT (1, raw bank IDs in rs1/rs2, signed sum of 16 byte products in
+rd). LOAD snapshots two 8-byte aligned little-endian beats. The runner
+rejects disabled operations, VDOT before CONFIG or without initialized
+operands, unsupported widths, invalid banks and inaccessible beats. These
+checks guard the software contract; they are not claims about hardware
+exception behavior. Spike does not model TileLink delays, cache coherence,
+UART timing, contention, or the VPU pipeline.
+
+Check `cfu_config`, `cfu_load` and `cfu_vdot` on stderr against the expected
+workload in addition to output parity and exit status. With the standard
+kernel one 48-byte Q·K needs 1 CONFIG, 6 LOADs and 3 VDOTs; `v4s8` must be
+zero. The opt-in self-test links `OPT='cfu ref'` and compares across the two
+RAM banks, including a scalar tail (`-44544`) and the all-`-128` bound
+(`262144`); it expects 2 CONFIGs, 8 LOADs, 4 VDOTs. Negative cases check
+mode mismatches, disabled/uninitialized use, unsupported precision, the
+memory hole, upper bound, misalignment and a vector crossing the RAM limit.
+
+## Default scalar SIMD mode
 
 Spike loads `PT_LOAD` segments into 64 MiB at `0x80000000..0x83ffffff` and
 starts at the ELF entry in M mode. It executes RV32IMAFC with Zicsr, Zifencei

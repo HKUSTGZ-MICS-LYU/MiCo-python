@@ -1,6 +1,6 @@
 # MiCo on VexiiRiscv RTL
 
-`run.sh` runs a bare-metal ELF on Verilator using the hardware project's
+By default `run.sh` runs a bare-metal ELF on Verilator using the hardware project's
 `ParamMiCo`, `MiCoMultiCyclePlugin` (32-bit SIMD) and `TestOptions`. It is not
 Spike or the BitNet CFU. The core is RV32IMAFC with Zicsr, Zifencei, counters,
 I/D L1 and BTB. Main RAM is `0x80000000..0x83ffffff` (64 MiB); the simulator
@@ -71,3 +71,27 @@ Returning from `main` enters `pass` even for a nonzero return value in the stock
 startup. Use `exit(1)` on mismatch and check application output as well as the
 exit status. `SIM_UNITS` is a failure timeout (default 20 billion simulation
 units, 10 per clock cycle); it is not a wall-clock limit.
+
+## Optional MiCoSoc (different address map and UART)
+
+With the same toolchain and `VEXII_DIR`, set `SOC_MODE=cfu` for the actual
+TileLink `VpuCfu` (128-bit registers and MAC, 64-bit bus), **not BitNet**.
+Use `SOC_MODE=simd` for `MiCoMultiCyclePlugin` on the same SoC. Both require
+`TARGET=vexii_soc`, RV32IMAFC, `SPRAM=1`, two in-place segments at `0x80000000`
+and `0x82000000` and unstripped symbols. VPU builds need the matching library's
+`__mico_cfu_vlen` marker. The harness uses the SoC's 256 KiB code RAM, a
+64 MiB ELF data budget within the sparse port, the stock memory agent with
+4 cycles of delay on A and seed 42, and 1 Mbaud UART. `SOC_CYCLES` is a
+failure watchdog (default 100,000,000). `SOC_COMMITS` counts from reset release
+through the first retired `pass`, excluding the subsequent UART drain. A `fail`,
+timeout, unexpected custom-0 class or no matching accelerator activity fails the run.
+
+```bash
+SOC_MODE=cfu RTL_WORK="$PWD/output/rtl-cfu" deploy/vexii/rtl/run.sh /absolute/path/to/probe.elf
+# No model files needed for the Q8 latency and alignment checks:
+python -m deploy.vexii.rtl.soc_bench output/fresh-qk qk
+```
+
+The paired benchmark checks application output and dynamic instruction counts
+before taking medians. See [Cactus on the CFU](../../../doc/CACTUS_CFU.md) for
+the probe, tiny decoder, CQ bit planes, full-model ISA runs and measured limits.

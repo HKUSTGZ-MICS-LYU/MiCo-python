@@ -8,7 +8,7 @@
 | Whistle | 语音转写、词时间戳、音频嵌入 | PyTorch / C 音频前端、编码器、交叉注意力、贪心转写、CQ 搜索与导出 |
 | Mirage | 结构描述、字段提取 | PyTorch / C 视觉主干、检测/文字框、带区域引用的紧凑描述、CQ 搜索与导出；实例掩码和 CTC OCR 仅 PyTorch |
 
-**裸机部署**：见 [VexiiRiscv MiCo：准备输入、链接、内存检查、指令级和 RTL 验证](CACTUS_VEXII.md)。三族共用一个 C 入口，每个 ELF 嵌入一个模型和一份输入。硬件要求是带 FPU、MiCo SIMD 的 RV32 核和足够的 RAM，不是默认小内存或 BitNet CFU 配置。
+**裸机部署**：见 [VexiiRiscv MiCo：准备输入、链接、内存检查、指令级和 RTL 验证](CACTUS_VEXII.md)和 [MiCoSoc VPU CFU 与 SIMD 对照](CACTUS_CFU.md)。三族共用一个 C 入口，每个 ELF 嵌入一个模型和一份输入。硬件要求是带 FPU 和匹配指令扩展的 RV32 核及足够的 RAM；VPU CFU 不是 BitNet CFU。
 
 **没有任务标签？** 见 [三模态无标签 MPQ 搜索](CACTUS_MPQ.md)：用主权重生成 CQ2/CQ4 候选，按教师 token KL 或音频/图像特征余弦距离搜索，不依赖官方 SDK。其他 MiCo 模型可直接使用 [通用 MiCoEval 目标](MPQ_DISTILL.md)。下文第 4 节保留有标签的 `smart_home` 基线。
 

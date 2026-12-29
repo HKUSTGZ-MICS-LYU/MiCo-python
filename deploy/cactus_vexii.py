@@ -162,8 +162,12 @@ def prepare(args):
     return meta
 
 
-def inspect_elf(directory, elf, ram_bytes=64 << 20):
-    """Check the actual load image, including alignment gaps, BSS and reserved stack."""
+def inspect_elf(directory, elf, ram_bytes=64 << 20, *, soc=None):
+    """Check in-place segments, reserved stack, payloads and selected Q8 kernel.
+
+    For the SoC profile ram_bytes bounds *external* RAM. The gap between
+    banks is not memory, and unused code RAM cannot cover a data overflow.
+    """
     meta = json.loads((directory / 'case.json').read_text())
     blob = elf.read_bytes()
     if len(blob) < 52 or blob[:7] != b'\x7fELF\x01\x01\x01':
@@ -173,11 +177,16 @@ def inspect_elf(directory, elf, ram_bytes=64 << 20):
         raise ValueError('expected Vexii RV32 single-float executable')
     ph = [struct.unpack_from('<8I', blob, phoff + i*stride) for i in range(n)]
     loads = [p for p in ph if p[0] == 1]
-    if len(loads) != 1 or loads[0][2:4] != (entry, entry):
-        raise ValueError('expected one in-place Vexii PT_LOAD')
-    _, off, _, _, filesz, memsz, _, _ = loads[0]
-    if filesz > memsz or off + filesz > len(blob) or not 0 < ram_bytes <= 64 << 20:
-        raise ValueError('invalid load image or RAM bound')
+    if soc not in (None, 'cfu', 'simd') or not 0 < ram_bytes <= 64 << 20:
+        raise ValueError('invalid SoC backend or RAM bound')
+    banks = [(entry, ram_bytes)] if not soc else [(entry, 256 << 10), (0x82000000, ram_bytes)]
+    if len(loads) != len(banks):
+        raise ValueError('unexpected PT_LOAD count; check --soc and SPRAM=1')
+    for seg, (base, _) in zip(loads, banks):
+        if (seg[2:4] != (base, base) or not 0 < seg[4] <= seg[5] or seg[1] + seg[4] > len(blob)):
+            raise ValueError('invalid in-place PT_LOAD segment')
+    if soc and (loads[0][6] != 5 or loads[1][6] != 6):
+        raise ValueError('expected separate RX and RW SoC segments')
     nm = subprocess.check_output(['riscv64-unknown-elf-nm', '-S', str(elf.resolve())], text=True)
     symbols = {}
     for line in nm.splitlines():
@@ -190,33 +199,56 @@ def inspect_elf(directory, elf, ram_bytes=64 << 20):
             raise ValueError(f'missing ELF symbol {name}')
         return symbols[name][0]
 
-    def contents(start, end):
-        if not entry <= start < end <= entry + filesz:
+    def contents(seg, start, end):
+        _, off, base, _, filesz, _, _, _ = seg
+        if not base <= start < end <= base + filesz:
             raise ValueError('symbol outside loaded bytes')
-        return memoryview(blob)[off+start-entry:off+end-entry]
+        return memoryview(blob)[off+start-base:off+end-base]
 
     for prefix, key in [('needle_cact', 'sha256'), ('cx_case', 'case_sha256')]:
         start, end = address(prefix + '_start'), address(prefix + '_end')
-        if start % 64 or hashlib.sha256(contents(start, end)).hexdigest() != meta[key]:
+        if start % 64 or hashlib.sha256(contents(loads[-1], start, end)).hexdigest() != meta[key]:
             raise ValueError(f'payload alignment or digest mismatch: {prefix}')
-    if address('_sp') != entry + memsz or address('_sp') - address('__stack_size') < address('_end'):
+    if (address('_sp') != loads[-1][2] + loads[-1][5] or not address('__stack_size') or
+            not loads[-1][2] + loads[-1][4] <= address('_end') <= address('_sp') - address('__stack_size')):
         raise ValueError('stack missing or overlapping static data')
     name = 'MiCo_Q8_MatMul'
     start = address(name)
-    code = contents(start, start + symbols[name][1])
+    code = contents(loads[0], start, start + symbols[name][1])
     # Count instruction sites, not matches in the weights or the upper half
     # of another instruction. The RTL driver counts dynamic commits separately.
-    sites = i = 0
+    words = []
+    i = 0
     while i < len(code):
         word = int.from_bytes(code[i:i+4], 'little')
-        sites += (word & 0xfe00707f) == 0x0200400b
+        if word & 3 == 3:
+            words.append(word)
         i += 4 if word & 3 == 3 else 2
-    if symbols[name][2] != 'T' or not sites:
+    sites = sum((w & 0xfe00707f) == 0x0200400b for w in words)
+    if symbols[name][2] != 'T':
+        raise ValueError('missing strong MiCo Q8 override')
+    extra = {}
+    if soc == 'cfu':
+        # Enable, fence.i, CONFIG(8,8), LOAD a5->v0 / a6->v1, VDOT v0,v1->t0
+        # emitted by the non-legacy VpuCfu kernel. LOAD alone is ambiguous.
+        required = {0xbc032073, 0x0000100f, 0x0084200b, 0x0007c00b, 0x0018400b, 0x0010128b}
+        if sites or not required.issubset(words) or address('__mico_cfu_vlen') != 128:
+            raise ValueError('expected SoC VPU Q8 override; check OPT=cfu VLEN=128 and BUILD')
+        extra.update(cfu_vlen=128, vdot_sites=words.count(0x0010128b))
+    elif not sites or '__mico_cfu_vlen' in symbols:
         raise ValueError('missing strong MiCo Q8 SIMD override; check OPT=simd and BUILD')
+    if soc:
+        extra.update(soc=soc, onchip_bytes=loads[0][5], onchip_limit=banks[0][1],
+                     external_bytes=loads[1][5], external_limit=ram_bytes,
+                     external_free_bytes=ram_bytes - loads[1][5])
+    memsz = sum(seg[5] for seg in loads)
+    limit = sum(size for _, size in banks)
+    fits = all(seg[5] <= size for seg, (_, size) in zip(loads, banks))
     probe = 'needle_arena' not in symbols
     return dict(family=meta['family'], probe=probe, elf_sha256=hashlib.sha256(blob).hexdigest(),
-                archive_bytes=meta['bytes'], load_bytes=filesz, ram_bytes=memsz, stack_bytes=address('__stack_size'),
-                ram_limit=ram_bytes, free_bytes=ram_bytes-memsz, fits=memsz <= ram_bytes, dotp8_sites=sites)
+                archive_bytes=meta['bytes'], load_bytes=sum(seg[4] for seg in loads), ram_bytes=memsz,
+                stack_bytes=address('__stack_size'), ram_limit=limit, free_bytes=limit-memsz,
+                fits=fits, dotp8_sites=sites, **extra)
 
 
 def _reference(directory, a, meta):
@@ -339,13 +371,14 @@ def main():
     check = sub.add_parser('inspect')
     check.add_argument('directory', type=Path)
     check.add_argument('elf', type=Path)
-    check.add_argument('--ram-bytes', type=int, default=64 << 20)
+    check.add_argument('--soc', choices=('cfu', 'simd'), help='MiCoSoc with 256 KiB code RAM and SPRAM=1')
+    check.add_argument('--ram-bytes', type=int, default=64 << 20, help='RAM budget (external RAM for --soc)')
     args = cli.parse_args()
     try:
         if args.action == 'prepare':
             result = prepare(args)
         elif args.action == 'inspect':
-            result = inspect_elf(args.directory, args.elf, args.ram_bytes)
+            result = inspect_elf(args.directory, args.elf, args.ram_bytes, soc=args.soc)
         else:
             result = decode(args.directory, args.log, compare=args.compare)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:

@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from deploy.cactus_vexii import _input, decode, inspect_elf, prepare
+from deploy.vexii.rtl.soc_bench import measure
 from mico_cactus.artifacts import verify
 
 
@@ -28,6 +30,19 @@ def _args(family, out, **kwargs):
 
 
 class TestInputs(unittest.TestCase):
+    def test_rtl_counts_not_just_pass_marker(self):
+        text = ('QK_CHECK K=48 rows=32 batch=1 ref0=-84608 cycles 10 11 12 11 11\n'
+                'QK_CHECK K=48 rows=32 batch=32 ref0=-84608 cycles 5 5 4 6 5\n'
+                'QK_PASS unaligned=62560\n'
+                'SOC_COMMITS mode=cfu cycles=9000 retired=8000 CONFIG=199 LOAD=2304 VDOT=1152 DOTP8x8=0\n'
+                'CACTUS_SOC_RTL_PASS\n')
+        self.assertEqual(measure('qk', 'cfu', text)['median_cycles'], {'batch1': 11, 'batch32': 5})
+        for bad in (text.replace('VDOT=1152', 'VDOT=0'), text.replace('DOTP8x8=0', 'DOTP8x8=1'),
+                    text.replace('mode=cfu', 'mode=simd'), text.replace('5 5 4 6 5', '5 5 6 5'),
+                    text.replace('CACTUS_SOC_RTL_PASS', ''), text + text):
+            with self.subTest(log=bad), self.assertRaises(ValueError):
+                measure('qk', 'cfu', bad)
+
     def test_prompt_and_wrong_modality(self):
         tok = SimpleNamespace(bos=2, pieces=[''] * 7 + ['<|im_end|>'], encode=lambda text: [5, 6])
         cfg, buf = _input(_args('needle3', None, text='hello'), tok)
@@ -69,12 +84,15 @@ class TestBuild(unittest.TestCase):
             self.skipTest(f'no cached {family} archive')
         return prepare(_args(family, self.case, archive=path, **kwargs))
 
-    def _build(self, target='host', probe=False, extra=()):
-        build = self.root / ('objects-' + target)
+    def _build(self, target='host', probe=False, extra=(), soc=None):
+        build = self.root / ('objects-' + target + (soc or ''))
         cmd = ['make', '-j2', '-C', str(PROJECT), 'MAIN=cactus', f'BUILD={build}',
                f'CACTUS_CASE={self.case}', f'TARGET={target}', f'CACTUS_PROBE={int(probe)}']
         if target == 'vexii':
             cmd.extend(['MARCH=rv32imafc_zifencei', 'LARGE_RAM=1', 'OPT=simd'])
+        elif target == 'vexii_soc':
+            cmd.extend(['MARCH=rv32imafc_zifencei', 'SPRAM=1', 'RAM_SIZE=256K',
+                        'SPARSE_RAM_SIZE=64M', 'VLEN=128', f'OPT={soc}'])
         result = subprocess.run([*cmd, *extra, 'compile'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
         return build / 'cactus.elf'
@@ -161,3 +179,48 @@ class TestBuild(unittest.TestCase):
         meta.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, 'digest mismatch'):
             inspect_elf(self.case, elf)
+
+    @unittest.skipUnless(CC and shutil.which('riscv64-unknown-elf-nm'), 'RV32 newlib compiler required')
+    def test_soc_banks_and_custom0_backends(self):
+        if 'rv32imafc/ilp32f' not in subprocess.check_output([CC, '--print-multi-lib'], text=True):
+            self.skipTest('no rv32imafc/ilp32f multilib')
+        self._prepare('needle3', tokens='2,10,20,30,40', max_new=5)
+        for mode, wrong in [('simd', 'cfu'), ('cfu', 'simd')]:
+            elf = self._build('vexii_soc', soc=mode)
+            report = inspect_elf(self.case, elf, soc=mode)
+            self.assertTrue(report['fits'])
+            self.assertFalse(report['probe'])
+            self.assertEqual(report['stack_bytes'], 512 << 10)
+            self.assertEqual(report['ram_bytes'], report['external_bytes'] + report['onchip_bytes'])
+            self.assertEqual(report['dotp8_sites'] > 0, mode == 'simd')
+            self.assertEqual(report.get('vdot_sites', 0) > 0, mode == 'cfu')
+            # One byte short in data still fails with spare RAM in the other bank.
+            short = inspect_elf(self.case, elf, report['external_bytes'] - 1, soc=mode)
+            self.assertGreater(short['free_bytes'], 0)
+            self.assertFalse(short['fits'])
+            with self.assertRaisesRegex(ValueError, 'PT_LOAD'):
+                inspect_elf(self.case, elf)
+            with self.assertRaisesRegex(ValueError, 'override'):
+                inspect_elf(self.case, elf, soc=wrong)
+
+        # Corrupt the config *instruction* but leave LOAD/VDOT and data alone.
+        # A naive scan for custom-0 or for byte patterns in weights would pass.
+        blob = bytearray(elf.read_bytes())
+        pos = blob.index(struct.pack('<I', 0x0084200b))
+        struct.pack_into('<I', blob, pos, 0x0044200b)
+        elf.write_bytes(blob)
+        with self.assertRaisesRegex(ValueError, 'VPU Q8 override'):
+            inspect_elf(self.case, elf, soc='cfu')
+
+    def test_cq_planes_fixture(self):
+        from deploy.vexii.rtl.cq_planes import generate
+        try:
+            verify('needle3')
+        except FileNotFoundError:
+            self.skipTest('no cached Needle archive')
+        generate(self.case)
+        header = (self.case / 'cq_fixture.h').read_text()
+        self.assertIn('layer00.q_proj, row 0, group 0', header)
+        self.assertIn('mhc_phi_pre, row 0, group 1', header)
+        with self.assertRaises(FileExistsError):
+            generate(self.case)

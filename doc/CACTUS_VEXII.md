@@ -1,6 +1,6 @@
 # Needle 3、Whistle、Mirage 部署到 VexiiRiscv MiCo
 
-**可行的配置是 RV32IMAFC + MiCo W32 + 64 MiB 可执行 RAM，每次加载一个 ELF。** 默认 `vexii.ld` 只有 10 MiB，三个发布模型都实际链接失败。这里不是 `vexii_soc`、BitNet CFU、RVV 或 FPGA 实板。指令集功能验证和 RTL 验证的覆盖面不同，见下文。
+本文是 **`TARGET=vexii`：RV32IMAFC + MiCo W32 + 64 MiB 可执行 RAM，每次加载一个 ELF**。默认 `vexii.ld` 只有 10 MiB，三个发布模型都实际链接失败。另见 [双 RAM 的 `TARGET=vexii_soc`：MiCo VPU CFU 与 SIMD 同条件实测](CACTUS_CFU.md)；两者的内存、控制台和指令编码不通用。均非 BitNet CFU、RVV 或 FPGA 实板。
 
 | 模型 | 主机离线准备 | 在目标处理器执行 | 返回给主机 |
 | --- | --- | --- | --- |

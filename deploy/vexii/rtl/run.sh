@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# Run a MiCo-Lib TARGET=vexii ELF on VexiiRiscv + MiCoMultiCyclePlugin.
+# TARGET=vexii by default; SOC_MODE=cfu|simd selects the two-bank MiCoSoc.
 set -euo pipefail
 fail() { printf 'vexii-rtl: %s\n' "$*" >&2; exit 2; }
 [[ $# == 1 && -f $1 && -r $1 ]] || fail "usage: VEXII_DIR=/path/to/VexiiMico $0 /path/to/model.elf"
 elf=$(realpath -- "$1")
-src=$(dirname -- "$(realpath -- "$0")")/CactusSim.scala
+here=$(dirname -- "$(realpath -- "$0")")
+case ${SOC_MODE:-} in
+  '') src=$here/CactusSim.scala ;;
+  cfu|simd) src=$here/CactusSocSim.scala ;;
+  *) fail 'SOC_MODE must be cfu or simd' ;;
+esac
 hw=$(realpath -e -- "${VEXII_DIR:?set VEXII_DIR to the built VexiiMico checkout}")
 work=$(realpath -m -- "${RTL_WORK:-$PWD/output/vexii-rtl}")
 [[ $work != "$hw" && $work != "$hw"/* ]] || fail 'set RTL_WORK outside VEXII_DIR'
@@ -53,6 +58,9 @@ if [[ ! -f $classes/.compiled ]]; then
   mkdir -p "$classes"
   "${java[@]}" scala.tools.nsc.Main -usejavacp -language:reflectiveCalls -Xplugin:"$plugin" -d "$classes" "$src"
   touch "$classes/.compiled"
+fi
+if [[ -n ${SOC_MODE:-} ]]; then
+  exec "${java[@]}" CactusSocSim "$SOC_MODE" "$elf" "${SOC_CYCLES:-100000000}"
 fi
 # A 10-unit clock period; use only a failure watchdog, never --pass-after.
 exec "${java[@]}" CactusSim --xlen 32 --with-rvc --with-rvm --with-rva --with-rvf \
