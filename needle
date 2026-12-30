@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+export HF_HUB_OFFLINE=1 CACTUS_TELEMETRY=0
+py=data/cactus/venv/bin/python
+if [ ! -x "$py" ]; then py=python3; fi
+exec "$py" -B -m mico_cactus.needle_host "$@"

@@ -19,6 +19,16 @@ from MiCoCact import CactArchive, CactConfig, CactIndex, fp32_tensor, write_cact
 from mico_cactus import artifacts
 from mico_cactus.__main__ import _execute, _parser
 from mico_cactus.evaluate import smart_home
+from mico_cactus.needle_host import interact
+
+
+class TestNeedleTerminal(unittest.TestCase):
+    def test_lines_and_exit(self):
+        for stop in ('', '/quit\nignored\n', '/exit\nignored\n'):
+            with self.subTest(stop=stop), patch('sys.stdin', io.StringIO('\nhello\n灯\n' + stop)), \
+                    patch('sys.stdout', new_callable=io.StringIO) as output:
+                interact(lambda text: text + '!')
+                self.assertEqual(output.getvalue(), 'hello!\n灯!\n')
 
 
 class TestArtifacts(unittest.TestCase):

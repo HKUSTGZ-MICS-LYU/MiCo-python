@@ -110,6 +110,8 @@ print(decoder.languages[ids[0] - decoder.text], decoder.tokenizer.decode(ids[1:]
 
 ### Needle 3
 
+在已准备好本地模型和 SDK 的主机上，运行 `./needle`，输入 `Turn on the kitchen lights.` 后回车。每行是独立请求；输出智能家居工具提议，`[]` 表示没有提议，不会执行设备操作。输入 `/quit` 或按 Ctrl+D 退出。要看 MiCo 原生 C 的原始续写，用 `./needle --raw`（需要 GCC 和 Make，使用 `TARGET=host`、ROW 和 32 个生成 token 的上限，不加工具模板）。Needle 3 是工具调用模型，不是通用聊天模型。
+
 ```sh
 python -m mico_cactus needle --tokens 2,10,20,30,40 --max-new 5
 python -m mico_cactus slice --depth 8 --out output/needle8.cact
