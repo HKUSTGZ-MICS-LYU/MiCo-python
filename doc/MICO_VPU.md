@@ -33,6 +33,8 @@
 
 ## 2. 复现与配置探索
 
+**整合版和原实验的区别**：当前硬件子模块以 `mico_soc` 的 `affee71` 为基线，只移植 VPU 变更。复现请使用该子模块的构建，不要求访问原实验分支。整合回归使用重新编译的 Vexii 源码和缓存的 SpinalHDL 依赖；下文原实验表格未替换为新版周期。SoC 验证仍是单解码器、单执行通道，不是 Large 配置。
+
 在 MiCo-python 根目录运行，使用空输出目录、GNU Make、RV32F newlib GCC、JDK 11、Verilator、Python 3.10。依赖准备见 [RTL 环境](../deploy/vexii/rtl/README.md)。测试使用 GCC 15.1、Verilator 5.035、Vexii `e1602d7712ac` 的已编译依赖以及 Spinal 缓存 `72624decebcf`。`vpu-classes.sh` 将本仓硬件子模块的四份 Scala 源和独立生成器编译到隔离目录并优先加载，不修改依赖工程。未验证全新 sbt 依赖构建。更换依赖应换 `VPU_BUILD` 和 `RTL_WORK`。
 
 ```bash
@@ -47,6 +49,8 @@ VPU_CLASSES="$classes" RTL_WORK="$PWD/output/unit" "$DR/check-vpu.sh"
 python -m deploy.vexii.rtl.vpu_bench output/sweep --vlen 512 --mac 128 --regs 4 --schedules 0 1 2
 python -m deploy.vexii.rtl.vpu_bench output/pipe --vlen 512 --mac 128 --regs 4 --schedules 2 --modes legacy both --pipe
 python -m deploy.vexii.rtl.vpu_bench output/short --vlen 128 --mac 128 --regs 4 --schedules 1 2 --modes legacy score both
+# 整合回归：VLEN/MAC/TileLink = 256/128/64
+python -m deploy.vexii.rtl.vpu_bench output/check256 --vlen 256 --mac 128 --regs 4 --schedules 0 2 --modes legacy both
 ```
 
 [扫参脚本](../deploy/vexii/rtl/vpu_bench.py)按软件版本只编译一次，每组 `results.json` 记录 SHA-256、原始采样、中位数、实际提交计数、重叠监视器结果。`VPU_TRACE` 的 `independent`、`chained` 表示 **在 LOAD 尚未全部返回时实际消费的 MAC 切片数**，分别对应两源已完整就绪、至少一个源尚未全齐；不是总线利用率，更不是节省的周期数。计数覆盖整个测试程序，不只某一个计时段。

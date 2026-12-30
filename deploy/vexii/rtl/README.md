@@ -9,13 +9,17 @@ console is at `0x10000000`. RVLS checking is disabled for the custom ISA.
 ## Dependencies
 
 Linux, Bash, `flock`, GNU make, C++, Verilator, a JDK with JNI headers, and
-an **already built** compatible VexiiMico checkout. Tested with JDK 11,
-Verilator 5.035 devel, Scala 2.12.18, VexiiMico
-`e1602d7712ac6962deefbbdeca9feb18469bc437`, and cached SpinalHDL dev classes
-reporting `72624decebcfb88543ec7f4dfb292cccd946669a`. The older hardware gitlink
-`d2c429b3` does **not** provide `ParamMiCo`. Use a separate compatible checkout;
-do not silently switch a shared submodule. A fresh SpinalHDL build may differ
-from those cached classes.
+an **already built** compatible VexiiMico checkout. Use the pinned `hw/VexiiMico`
+submodule (VPU changes on `mico_soc` at `affee71`). The earlier experimental
+branch is not required. The integration check rebuilt the Vexii sources with
+JDK 11, Scala 2.12.18, the pinned RVLS bindings and cached SpinalHDL dev classes
+reporting `72624decebcfb88543ec7f4dfb292cccd946669a`, then used Verilator
+5.035 devel. A fresh SpinalHDL build may differ. The historical hardware
+gitlink `d2c429b3` does **not** provide `ParamMiCo`.
+
+The current MiCo-Lib SoC linker reserves a Coral VRAM header. For these non-RVV
+profiles it must be an empty, zero-address, zero-flags placeholder after the two
+real LOAD segments. The host and RTL checks also accept the original two-bank ELF.
 
 To prepare dependencies in a **writable** hardware checkout, initialize its
 SpinalHDL and RVLS sources and use its sbt build. Skip this step if built:

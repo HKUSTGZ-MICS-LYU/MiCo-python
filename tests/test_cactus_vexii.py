@@ -222,9 +222,26 @@ class TestBuild(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'override'):
                 inspect_elf(self.case, elf, soc=wrong)
 
+        blob = bytearray(elf.read_bytes())
+        # A two-bank binary and the new linker's empty VRAM placeholder are
+        # both valid. An extra bank (even BSS only) must still be rejected.
+        phoff, = struct.unpack_from('<I', blob, 28)
+        count, = struct.unpack_from('<H', blob, 44)
+        extra = phoff + 32 * (count - 1)
+        ph = struct.unpack_from('<8I', blob, extra)
+        if ph[0] == 1 and ph[2:7] == (0, 0, 0, 0, 0):
+            struct.pack_into('<H', blob, 44, count - 1)
+            elf.write_bytes(blob)
+            self.assertTrue(inspect_elf(self.case, elf, soc='cfu')['fits'])
+            struct.pack_into('<H', blob, 44, count)
+            struct.pack_into('<I', blob, extra + 20, 4)
+            elf.write_bytes(blob)
+            with self.assertRaisesRegex(ValueError, 'PT_LOAD'):
+                inspect_elf(self.case, elf, soc='cfu')
+            struct.pack_into('<I', blob, extra + 20, 0)
+
         # Corrupt the config *instruction* but leave LOAD/VDOT and data alone.
         # A naive scan for custom-0 or for byte patterns in weights would pass.
-        blob = bytearray(elf.read_bytes())
         pos = blob.index(struct.pack('<I', 0x0084200b))
         struct.pack_into('<I', blob, pos, 0x0044200b)
         elf.write_bytes(blob)

@@ -22,7 +22,11 @@ object CactusSocSim extends App {
   def u32(v: Long): Long = v & 0xffffffffL
   require(image.fBytes(4) == 1 && image.fBytes(5) == 1 && elf.e_machine == 243 &&
     (elf.e_flags & 6) == 2 && u32(elf.e_entry) == 0x80000000L, "expected RV32F ELF")
-  val segments = (0 until elf.e_phnum).map(elf.getProgramHeader).filter(_.p_type == ElfSegment.PT_LOAD)
+  val loads = (0 until elf.e_phnum).map(elf.getProgramHeader).filter(_.p_type == ElfSegment.PT_LOAD)
+  // Match inspect_elf: the Coral linker script can emit a final empty VRAM
+  // placeholder. Never accept mapped VRAM or a third payload in this SoC.
+  val segments = if (loads.size == 3 && loads.last.p_vaddr == 0 && loads.last.p_paddr == 0 &&
+    loads.last.p_filesz == 0 && loads.last.p_memsz == 0 && loads.last.p_flags == 0) loads.init else loads
   val regions = Seq((0x80000000L, 256L << 10), (0x82000000L, 64L << 20))
   require(segments.size == 2 && segments.zip(regions).forall { case (seg, (base, size)) =>
     u32(seg.p_vaddr) == base && seg.p_paddr == seg.p_vaddr && u32(seg.p_memsz) <= size &&

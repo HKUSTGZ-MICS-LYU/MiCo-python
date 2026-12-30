@@ -179,6 +179,10 @@ def inspect_elf(directory, elf, ram_bytes=64 << 20, *, soc=None):
     loads = [p for p in ph if p[0] == 1]
     if soc not in (None, 'cfu', 'simd') or not 0 < ram_bytes <= 64 << 20:
         raise ValueError('invalid SoC backend or RAM bound')
+    # The Coral-capable soc_sp.ld reserves a final VRAM program header even
+    # for non-RVV builds. Accept only its inert, zero-address placeholder.
+    if soc and len(loads) == 3 and loads[-1][2:7] == (0, 0, 0, 0, 0):
+        loads.pop()
     banks = [(entry, ram_bytes)] if not soc else [(entry, 256 << 10), (0x82000000, ram_bytes)]
     if len(loads) != len(banks):
         raise ValueError('unexpected PT_LOAD count; check --soc and SPRAM=1')

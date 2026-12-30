@@ -99,7 +99,7 @@ done
 
 ## 4. 在 VexiiRiscv RTL 上做有界验证
 
-使用 [Verilator 驱动和准备说明](../deploy/vexii/rtl/README.md)。原始测试使用外部已有的 VexiiMico `e1602d7712ac`、SpinalHDL `72624dec` 编译类、JDK 11 和 Verilator 5.035。旧硬件 gitlink `d2c429b3` 缺 `ParamMiCo`，**不能直接使用**；新 [MiCo VPU 分支](MICO_VPU.md) 以实测的 `e1602d7712ac` 为基线。未验证从零构建这些类。驱动要求 32 位 `MiCoMultiCyclePlugin`，关闭不识别该扩展的 RVLS，用实际提交端口计数。设置好 `D`、`rv` 后：
+使用 [Verilator 驱动和准备说明](../deploy/vexii/rtl/README.md)。原始测试使用外部已有的 VexiiMico `e1602d7712ac`、SpinalHDL `72624dec` 编译类、JDK 11 和 Verilator 5.035。旧硬件 gitlink `d2c429b3` 缺 `ParamMiCo`，**不能直接使用**。本仓现指向基于上游 `mico_soc` 的 [MiCo VPU 移植版](MICO_VPU.md)，不需要原实验分支。驱动要求 32 位 `MiCoMultiCyclePlugin`，关闭不识别该扩展的 RVLS，用实际提交端口计数。设置好 `D`、`rv` 后：
 
 ```bash
 export VEXII_DIR=/path/to/compatible-built-VexiiMico
