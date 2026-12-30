@@ -4,14 +4,15 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
 from MiCoCact import CactArchive, slice_archive, write_cact
 from MiCoNeedleGen import archive_bit_map, cq_size_report, export_cact
-from models.Needle import NeedleConfig, SimpleAttentionNetwork, archive_tensor_map
-from needle_ref import NeedleRef
+from models.Needle import NeedleConfig, SimpleAttentionNetwork, _fake_quant, archive_tensor_map
+from needle_ref import NeedleRef, fake_quant_act
 
 
 class TestNativeNeedle(unittest.TestCase):
@@ -41,21 +42,52 @@ class TestNativeNeedle(unittest.TestCase):
 
     @torch.inference_mode()
     def test_numpy_parity_and_kv_switch(self):
-        tokens = torch.tensor([self.ids])
+        # Use a five-token probe with a margin from A8 half-steps for the
+        # strict end-to-end comparison. On self.ids, AVX2 reductions can put
+        # the same layer-2 activation at 42.499992 vs 42.50002 before round.
+        ids = [2, 15, 30, 45, 60]
+        tokens = torch.tensor([ids])
         outputs = []
         for quant, kv in ((False, False), (True, False), (True, True)):
             with self.subTest(quant=quant, kv_quant=kv):
                 ref = NeedleRef(self.archive, kv_quant=kv)
                 logits = self.model(tokens, quant=quant, kv_quant=kv)
+                outputs.append(logits)
                 self.assertEqual(logits.shape, (1, 5, 128))
-                np.testing.assert_allclose(logits[0].numpy(), ref.forward(self.ids, quant=quant),
+                np.testing.assert_allclose(logits[0].numpy(), ref.forward(ids, quant=quant),
                                            atol=2e-6, rtol=1e-5)
                 confidence = self.model.forward_confidence(tokens, quant=quant, kv_quant=kv)
-                self.assertAlmostEqual(confidence.item(), ref.confidence(self.ids, quant=quant),
+                self.assertAlmostEqual(confidence.item(), ref.confidence(ids, quant=quant),
                                        delta=2e-6)
-                outputs.append(logits)
         self.assertGreater((outputs[1] - outputs[2]).abs().max().item(), 1e-4)
         torch.testing.assert_close(self.model(tokens, quant=True), outputs[1], rtol=0, atol=0)
+
+    @torch.inference_mode()
+    def test_quantizer_parity_on_original_activations(self):
+        # Compare both quantizers on *identical* pre-rounding inputs, without
+        # substituting any reference results into the model's forward pass.
+        def checked(x, *args, **kwargs):
+            actual = _fake_quant(x, *args, **kwargs)
+            np.testing.assert_array_equal(actual.numpy(), fake_quant_act(x.numpy()))
+            return actual
+
+        tokens = torch.tensor([self.ids])
+        for kv in (False, True):
+            with self.subTest(kv_quant=kv), patch('models.Needle._fake_quant', side_effect=checked) as quantize:
+                logits = self.model(tokens, quant=True, kv_quant=kv)
+                self.assertGreater(quantize.call_count, 0)
+                ref = NeedleRef(self.archive, kv_quant=kv).forward(self.ids, quant=True)
+                np.testing.assert_array_equal(logits[0].argmax(-1).numpy(), ref.argmax(-1))
+
+    def test_a8_half_steps(self):
+        # absmax=127 fixes the scale at one. Include exact ties (even and odd
+        # lower integers), neighbours one float32 ULP away and both signs.
+        ties = np.array([28.5, 41.5, 42.5], dtype=np.float32)
+        x = np.r_[127, np.nextafter(ties, -np.inf), ties, np.nextafter(ties, np.inf)].astype(np.float32)
+        expected = np.array([127, 28, 41, 42, 28, 42, 42, 29, 42, 43], dtype=np.float32)
+        x, expected = np.stack([x, -x]), np.stack([expected, -expected])
+        np.testing.assert_array_equal(_fake_quant(torch.from_numpy(x)).numpy(), expected)
+        np.testing.assert_array_equal(fake_quant_act(x), expected)
 
     @torch.inference_mode()
     def test_depth_slices_remap_weights_and_match_logits(self):
