@@ -21,8 +21,10 @@ except ImportError:
 
 from tqdm import tqdm
 
+from MiCoDistill import DISTILL_OBJECTIVES, Distillation
+from MiCoMisc import AttentionQuantMixin
 from MiCoModel import MiCoModel, from_torch
-from MiCoQLayers import BitConv2d, BitLinear
+from MiCoQLayers import BitConv2d, BitLinear, BitQLayer
 from MiCoCodeGen import MiCoCodeGen
 from MiCoUtils import fuse_model
 from SimUtils import gen_sim_bitfusion, sim_mico, run_host
@@ -33,18 +35,44 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 warnings.filterwarnings("ignore")
 
+
+def _fp_teacher(model):
+    """Never change a caller's training mode, parameters or quantization switches."""
+    teacher = deepcopy(model).eval().requires_grad_(False)
+    for layer in teacher.modules():
+        if isinstance(layer, BitQLayer):
+            # unset_qscheme() alone leaves the QAT branch active.
+            layer.qat = layer.qforward = False
+            layer.qw = layer.qw_scale = None
+        if isinstance(layer, AttentionQuantMixin):
+            layer.set_quantization()
+    return teacher
+
+
 class MiCoEval:
-    def __init__(self, model: MiCoModel | str, 
-                 epochs: int, 
-                 train_loader: DataLoader, 
-                 test_loader: DataLoader, 
+    def __init__(self, model: MiCoModel | str,
+                 epochs: int = 0,
+                 train_loader: DataLoader | None = None,
+                 test_loader: DataLoader | None = None,
                  pretrained_model: str = "",
                  lr=0.0001, model_name = "", 
                  objective='ptq_acc',
                  constraint='bops',
                  linear_group_size = 0,
-                 output_json='output/json/mico_eval.json') -> None:
-        
+                 output_json='output/json/mico_eval.json', *,
+                 calibration=None, teacher=None, forward_fn=None,
+                 temperature=1.0, cache_teacher=True) -> None:
+        """For kl/cosine supply a batched tensor or an iterable of DistillBatch.
+
+        forward_fn(model, batch) optionally maps either model to aligned logits
+        or features. The in-memory model weights suffice if no checkpoint is given.
+        """
+        distilling = objective in DISTILL_OBJECTIVES
+        if distilling and calibration is None:
+            raise ValueError('kl/cosine require explicit unlabeled calibration inputs')
+        if not distilling and calibration is not None:
+            raise ValueError('calibration requires objective="kl" or "cosine"')
+
         self.model = model
         self.epochs = epochs
         self.train_loader = train_loader
@@ -55,8 +83,15 @@ class MiCoEval:
 
         self.from_torch = isinstance(model, str)  # If model is a string, load from torchvision
 
-        self.load_pretrain()
-        print("Pretrained Model Loaded.")
+        if distilling and not self.from_torch:
+            # Scheme changes replace modules. Isolate the student too, including
+            # when the caller supplied the very same object as teacher.
+            self.model = deepcopy(model).requires_grad_(False)
+            if self.pretrained_model:
+                self.load_pretrain(device=self.model.current_device())
+        else:
+            self.load_pretrain()
+            print("Pretrained Model Loaded.")
 
         self.output_json = output_json
         self.cache_format = 'csv' if str(self.output_json).lower().endswith('.csv') else 'json'
@@ -64,17 +99,26 @@ class MiCoEval:
         self.n_layers = self.model.n_layers
         self.dim = self.n_layers * 2
         
-        self.data_trace = self._load_data_trace()
+        self._distillation = None
+        if distilling:
+            source = self.model if teacher is None else teacher
+            self._distillation = Distillation(_fp_teacher(source), calibration,
+                                              forward_fn=forward_fn, temperature=temperature,
+                                              cache_teacher=cache_teacher)
+        self.data_trace = {} if distilling else self._load_data_trace()
         
         self.set_eval(objective)
         self.set_constraint(constraint)
 
-        self.fp_res = self.eval_fp()
-        self.fp_acc = self.eval_fp()['TestAcc']
-        self.fp_loss = self.eval_fp()['TestLoss']
+        if distilling:
+            self.fp_res = self.fp_acc = self.fp_loss = None
+        else:
+            self.fp_res = self.eval_fp()
+            self.fp_acc = self.eval_fp()['TestAcc']
+            self.fp_loss = self.eval_fp()['TestLoss']
         # Initial Conversion and Test
-        res = self.eval_f([8]*self.n_layers*2)
-        self.baseline_acc = res
+        self.baseline_score = self.eval_f([8]*self.n_layers*2)
+        self.baseline_acc = None if distilling else self.baseline_score
         self.layers = self.model.get_qlayers()
         assert self.n_layers > 0, "No QLayer found! Please convert the model first."
         
@@ -96,9 +140,12 @@ class MiCoEval:
         print("Number of QLayers: ", self.n_layers)
         print("Total MACs: ", np.sum(self.layer_macs))
         print("Total Params: ", np.sum(self.layer_params))
-        print("INT8 Model Accuracy: ", res)
-        print("FP Model Accuracy: ", self.fp_acc)
-        print("FP Model Loss:", self.fp_loss)
+        if distilling:
+            print(f"INT8 negative {objective} loss:", self.baseline_score)
+        else:
+            print("INT8 Model Accuracy: ", self.baseline_acc)
+            print("FP Model Accuracy: ", self.fp_acc)
+            print("FP Model Loss:", self.fp_loss)
         return
     
     def get_layer_info(self):
@@ -196,6 +243,13 @@ class MiCoEval:
         if not use_cache:
             return self.eval_f(scheme)
 
+        if self.objective in DISTILL_OBJECTIVES:
+            # The legacy file key omits inputs, teacher/student weights, adapters
+            # and temperature. Reuse only the evaluator-local teacher targets.
+            if offline:
+                raise ValueError('No cached result: kl/cosine do not use the disk score cache')
+            return self.eval_f(scheme)
+
         cache_key = self._scheme_to_key(scheme)
         legacy_key = str(scheme)
         with self._cache_lock(exclusive=True):
@@ -228,6 +282,8 @@ class MiCoEval:
         return res
 
     def set_eval(self, objective: str):
+        if objective in DISTILL_OBJECTIVES and self._distillation is None:
+            raise ValueError('initialize MiCoEval with kl/cosine and unlabeled calibration inputs')
         self.objective = objective
         self.eval_f = self.eval_dict()[objective]
         return
@@ -239,6 +295,8 @@ class MiCoEval:
 
     def eval_dict(self):
         return {
+            'kl': lambda scheme: -self.distill_metrics(scheme, 'kl')['loss'],
+            'cosine': lambda scheme: -self.distill_metrics(scheme, 'cosine')['loss'],
             'ptq_acc': self.eval_ptq,
             'qat_acc': self.eval_qat,
             'torchao_acc': self.eval_torchao,
@@ -252,13 +310,15 @@ class MiCoEval:
             'latency_torchao': lambda scheme: self.eval_latency(scheme, 'torchao')
         }
 
-    def load_pretrain(self):
+    def load_pretrain(self, device=None):
+        if device is None:
+            device = DEVICE
         if self.from_torch:
-            self.model = get_model(self.model, weights="DEFAULT").to(DEVICE)
-            self.model = from_torch(self.model).to(DEVICE)
+            self.model = get_model(self.model, weights="DEFAULT").to(device)
+            self.model = from_torch(self.model).to(device)
         else:
-            self.model = self.model.to(DEVICE)
-            ckpt = torch.load(self.pretrained_model, weights_only=False, map_location=DEVICE)
+            self.model = self.model.to(device)
+            ckpt = torch.load(self.pretrained_model, weights_only=False, map_location=device)
             if "model" in ckpt:
                 ckpt = ckpt["model"]
             self.model.load_state_dict(ckpt)
@@ -333,6 +393,19 @@ class MiCoEval:
     def eval_fp(self):
         self.model.unset_qscheme()
         return self.model.test(self.test_loader)
+
+    def distill_metrics(self, scheme: list, objective=None):
+        """Evaluate a PTQ scheme and report positive loss and diagnostics."""
+        if self._distillation is None:
+            raise ValueError('initialize MiCoEval with kl/cosine and unlabeled calibration inputs')
+        if len(scheme) != self.dim:
+            raise ValueError(f'expected {self.dim} weight/activation bits')
+        bits = list(scheme)
+        self.model.set_qscheme([bits[:self.n_layers], bits[self.n_layers:]],
+                               qat=False, group_size=self.group_size)
+        # set_qscheme creates new modules in training mode.
+        self.model.eval()
+        return self._distillation.score(self.model, self.objective if objective is None else objective)
 
     def eval_ptq_loss(self, scheme: list):
         wq = scheme[:self.n_layers]

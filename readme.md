@@ -123,6 +123,7 @@ Here are the main components/modules of MiCo.
 + `MiCoModel`: Basic model class of MiCo, offering unified training/testing methods, and the layer-wise bitwidth assignment method.
 + `MiCoQLayers`: Fundamental quantized layer classes for MiCo models and quantization functions.
 + `MiCoEval`: Model evaluation for MiCo models, evaluating accuracy, BOPs, MACs, end-to-end latency results.
++ `MiCoDistill`: Label-free PTQ objectives for MiCoEval and Cactus (teacher KL or feature cosine).
 + `MiCoAnalysis`: Various statistics for quantized models.
 + `MiCoDatasets`: Dataset loaders for all supported datasets.
 + `MiCoLLMEval`: Evaluation utilities for LLM models, including token agreement, generation comparison, and perplexity analysis.
@@ -168,6 +169,11 @@ Here are the main components/modules of MiCo.
 + [Memory Optimization](doc/MEMORY_OPTIMIZATION.md)
 + [MiCo Searcher Algorithm](doc/MICO_SEARCHER_ALGORITHM.md)
 + [LLM Evaluation Methods](doc/LLM_EVALUATION.md)
++ [Label-free PTQ with MiCoEval and MiCoSearcher](doc/MPQ_DISTILL.md)
++ [Cactus 4: native Needle 3, Whistle ASR and Mirage vision](doc/CACTUS.md) · [Mixed CQ2/CQ4 search](doc/CACTUS_MPQ.md)
++ [Cactus on VexiiRiscv MiCo: RV32F ELFs, memory checks, Spike and RTL](doc/CACTUS_VEXII.md)
++ [MiCoSoc: Cactus on VPU CFU vs. SIMD, QK cycles and CQ bit-plane tests](doc/CACTUS_CFU.md)
++ [MiCo VPU: query reuse, posted LOADs, scoreboard, chaining and Vivado trade-offs](doc/MICO_VPU.md)
 
 ## Publication
 
