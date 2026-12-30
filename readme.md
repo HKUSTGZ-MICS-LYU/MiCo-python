@@ -173,6 +173,7 @@ Here are the main components/modules of MiCo.
 + [Cactus 4: native Needle 3, Whistle ASR and Mirage vision](doc/CACTUS.md) · [Mixed CQ2/CQ4 search](doc/CACTUS_MPQ.md)
 + [Cactus on VexiiRiscv MiCo: RV32F ELFs, memory checks, Spike and RTL](doc/CACTUS_VEXII.md)
 + [MiCoSoc: Cactus on VPU CFU vs. SIMD, QK cycles and CQ bit-plane tests](doc/CACTUS_CFU.md)
++ [MiCo VPU: query reuse, posted LOADs, scoreboard, chaining and Vivado trade-offs](doc/MICO_VPU.md)
 
 ## Publication
 

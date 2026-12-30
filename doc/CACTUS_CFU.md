@@ -1,5 +1,7 @@
 # Cactus 在 MiCoSoc 上：VPU CFU 与 SIMD
 
+本文保留两寄存器、阻塞式 LOAD 和逐键调用的原始基线。新增的跨步调度、异步 LOAD、Scoreboard、分片 Chaining 与 Vivado 测量见 [MiCo VPU 软硬件优化](MICO_VPU.md)。两版不要混用动态指令计数。
+
 本次测试的是 **`TARGET=vexii_soc OPT=cfu` 的 `VpuCfu`**，不是 `OPT=bncfu`、裸核 `TARGET=vexii` 或 FPGA。`OPT=simd` 对照也运行在 `vexii_soc`，不拿以前裸核的周期作分母。三模型共用同一个[裸机入口](../project/cactus.c)。完整固件的功能用扩展 Spike 检查；周期只来自实跑的 Verilator RTL。
 
 ## 1. 真实硬件接口与内存图

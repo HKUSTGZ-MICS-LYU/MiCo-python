@@ -2,7 +2,7 @@
 
 Run the **original, unstripped** MiCo `TARGET=vexii LARGE_RAM=1 OPT=simd
 MARCH=rv32imafc_zifencei` ELF (default) or a `vexii_soc` VPU CFU ELF
-(explicit `CFU_VLEN=128` below). This is a single-hart functional test, not RTL
+(explicit `CFU_VLEN` below). This is a single-hart functional test, not RTL
 or a cycle-accurate model. It does not patch the ELF, inject arguments, initialize
 `gp`, or replace inference with host code. Only run trusted project ELFs.
 
@@ -98,14 +98,21 @@ example, **not** model throughput, end-to-end time, or Vexii performance.
 
 For SoC firmware built with `TARGET=vexii_soc OPT=cfu VLEN=128 SPRAM=1
 RAM_SIZE=256K SPARSE_RAM_SIZE=64M STACK_SIZE=512K HEAP_SIZE=0
-MARCH=rv32imafc_zifencei` and `-DUSE_GP`, opt in **per command**. Do not
-set `CFU_VLEN` for the default scalar SIMD tests. The instructions do not
-encode the VPU length. If the ELF supplies the absolute `__mico_cfu_vlen`
-symbol, a mismatch is rejected; for older builds verify the flags separately.
+MARCH=rv32imafc_zifencei` and `-DUSE_GP`, opt in **per command**. Leave both
+CFU variables unset for the default scalar SIMD tests. `CFU_VLEN` accepts 128,
+256 or 512 **bits**, matching `VLEN` at build time. `CFU_VREGS` accepts 2
+(default) or 4 and requires `CFU_VLEN`. Use 4 with `VPU_SCHEDULE=2` for the
+alternating key registers. The instructions do not encode the VPU length.
+An ELF `__mico_cfu_vlen` must match exactly; `__mico_cfu_vregs` must specify
+a supported **minimum** no greater than the selected register count. For older
+objects without these symbols, verify build settings separately. Changing the
+modelled vector length does not bypass any firmware-specific build constraints.
 
 ```bash
 CFU_VLEN=128 "$RUNNER/check.sh" "$PWD"
-CFU_VLEN=128 MAX_INSNS=500000000000 TIMEOUT_SEC=5400 \
+CFU_VLEN=512 CFU_VREGS=4 "$RUNNER/check.sh" "$PWD"
+# Example: 128-bit firmware with VPU_SCHEDULE=2 and CACTUS_QK_BATCH=1
+CFU_VLEN=128 CFU_VREGS=4 MAX_INSNS=500000000000 TIMEOUT_SEC=5400 \
     "$RUNNER/run.sh" /absolute/path/to/soc-cfu.elf \
     >"$ISA_BUILD/soc.out" 2>"$ISA_BUILD/soc.isa.log"
 ```
@@ -115,25 +122,44 @@ at `0x82000000`. The SoC UART accepts 32-bit writes at `0x10001000`; its
 status at `0x10001004` reports one TX slot. The simulated CLINT clock is the
 same as below. Scalar SIMD and its debug console are **not** available.
 
-The implemented path is the `MiCo_Q8_MatMul` override, not the BitNet CFU:
+The implemented Q8×Q8 instructions serve both `MiCo_Q8_MatMul` and
+`MiCo_Q8_MatVecStrided` (not BitNet CFU):
 enable with CSR `0xbc0` bit 31, custom-0 `funct7=0`, CONFIG (funct3 2,
-raw rs1/rs2 fields 8/8), LOAD (4, XPR address in rs1, raw bank 0 or 1 in
-rs2) and VDOT (1, raw bank IDs in rs1/rs2, signed sum of 16 byte products in
-rd). LOAD snapshots two 8-byte aligned little-endian beats. The runner
+raw rs1/rs2 fields 8/8), LOAD (4, XPR address in rs1, bank index in rs2)
+and VDOT (1, raw bank IDs in rs1/rs2, signed sum of `CFU_VLEN / 8` byte
+products in rd). Registers 2 and 3 require explicit `CFU_VREGS=4`. Each LOAD
+snapshots `CFU_VLEN / 64` aligned little-endian 8-byte beats in program order. The runner
 rejects disabled operations, VDOT before CONFIG or without initialized
 operands, unsupported widths, invalid banks and inaccessible beats. These
 checks guard the software contract; they are not claims about hardware
 exception behavior. Spike does not model TileLink delays, cache coherence,
-UART timing, contention, or the VPU pipeline.
+UART timing, contention, early LOAD acknowledgement, scoreboard stalls or
+beat-level chaining. Use RTL to check these and to measure cycles.
 
 Check `cfu_config`, `cfu_load` and `cfu_vdot` on stderr against the expected
-workload in addition to output parity and exit status. With the standard
-kernel one 48-byte Q·K needs 1 CONFIG, 6 LOADs and 3 VDOTs; `v4s8` must be
-zero. The opt-in self-test links `OPT='cfu ref'` and compares across the two
-RAM banks, including a scalar tail (`-44544`) and the all-`-128` bound
-(`262144`); it expects 2 CONFIGs, 8 LOADs, 4 VDOTs. Negative cases check
-mode mismatches, disabled/uninitialized use, unsupported precision, the
-memory hole, upper bound, misalignment and a vector crossing the RAM limit.
+workload in addition to output parity and exit status. At VLEN=128 the original
+per-key 48-byte Q·K needs 1 CONFIG, 6 LOADs and 3 VDOTs; `v4s8` must be zero.
+For a short aligned batch of N such keys reusing one query slice per pass,
+expect 1 CONFIG, `3*(N+1)` LOADs and `3*N` VDOTs. Register-blocked tiles,
+window splits and masked keys can change the number of calls or query LOADs.
+
+The opt-in self-test links `OPT='cfu ref'` with `VPU_SCHEDULE=0` (2 registers)
+or `VPU_SCHEDULE=2` (4 registers). It compares across the two RAM banks,
+including a scalar tail and the all-`-128` bound (`-44544` and `262144` at
+128 bits); it expects 2 CONFIGs, 8 LOADs, 4 VDOTs. The odd three-row strided
+test expects 1 CONFIG, 4 LOADs, 3 VDOTs and matches the scalar reference. A
+raw register 2/3 test exercises the final byte of each vector. Negative cases
+check mode and symbol mismatches, disabled/uninitialized use, unsupported
+precision, invalid banks, the memory hole, upper bound, misalignment and a
+vector crossing the RAM limit. To exercise the full supported matrix:
+
+```bash
+for bits in 128 256 512; do
+    for regs in 2 4; do
+        CFU_VLEN=$bits CFU_VREGS=$regs "$RUNNER/check.sh" "$PWD"
+    done
+done
+```
 
 ## Default scalar SIMD mode
 

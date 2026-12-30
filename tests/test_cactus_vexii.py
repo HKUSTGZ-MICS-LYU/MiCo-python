@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw
 
 from deploy.cactus_vexii import _input, decode, inspect_elf, prepare
 from deploy.vexii.rtl.soc_bench import measure
+from deploy.vexii.rtl.vpu_bench import expected, record
 from mico_cactus.artifacts import verify
 
 
@@ -30,6 +31,24 @@ def _args(family, out, **kwargs):
 
 
 class TestInputs(unittest.TestCase):
+    def test_vpu_overlap_checks(self):
+        self.assertEqual(expected(128, 0), (26, 8822, 5416, 0))
+        self.assertEqual(expected(128, 1), (26, 6132, 5415, 0))
+        self.assertEqual(expected(512, 2), (26, 1304, 1196, 0))
+        log = ('VPU_CASE rows=32 dim=48 stride=96 mat=0 cycles 9 11 9 10 10\n'
+               'VPU_CASE rows=65 dim=64 stride=120 mat=0 cycles 1 1 2 1 1\n'
+               'VPU_CASE rows=32 dim=128 stride=128 mat=1 cycles 5 4 6 5 5\n'
+               'VPU_SCHEDULE_PASS\n'
+               'VPU_TRACE mode=both early=1304 gets=10432 peak=2 slices=4784 independent=1744 chained=2887\n'
+               'SOC_COMMITS mode=cfu cycles=1136398 retired=888281 CONFIG=26 LOAD=1304 VDOT=1196 DOTP8x8=0\n'
+               'CACTUS_SOC_RTL_PASS\n')
+        self.assertEqual(record(log, 'both', 512, 128, 2)['median_cycles']['2x32x128'], 5)
+        for invalid in (log.replace('1196', '1195'), log.replace('peak=2', 'peak=1'),
+                        log.replace('gets=10432', 'gets=0'), log.replace('9 11', '9'),
+                        log.replace('VPU_SCHEDULE_PASS', 'VPU_BAD'), log + log):
+            with self.subTest(log=invalid), self.assertRaises(ValueError):
+                record(invalid, 'both', 512, 128, 2)
+
     def test_rtl_counts_not_just_pass_marker(self):
         text = ('QK_CHECK K=48 rows=32 batch=1 ref0=-84608 cycles 10 11 12 11 11\n'
                 'QK_CHECK K=48 rows=32 batch=32 ref0=-84608 cycles 5 5 4 6 5\n'
@@ -85,7 +104,7 @@ class TestBuild(unittest.TestCase):
         return prepare(_args(family, self.case, archive=path, **kwargs))
 
     def _build(self, target='host', probe=False, extra=(), soc=None):
-        build = self.root / ('objects-' + target + (soc or ''))
+        build = self.root / ('objects-' + target + (soc or '') + '-'.join(extra))
         cmd = ['make', '-j2', '-C', str(PROJECT), 'MAIN=cactus', f'BUILD={build}',
                f'CACTUS_CASE={self.case}', f'TARGET={target}', f'CACTUS_PROBE={int(probe)}']
         if target == 'vexii':
@@ -211,6 +230,33 @@ class TestBuild(unittest.TestCase):
         elf.write_bytes(blob)
         with self.assertRaisesRegex(ValueError, 'VPU Q8 override'):
             inspect_elf(self.case, elf, soc='cfu')
+
+    @unittest.skipUnless(CC and shutil.which('riscv64-unknown-elf-nm'), 'RV32 newlib compiler required')
+    def test_vpu_scheduled_elf(self):
+        if 'rv32imafc/ilp32f' not in subprocess.check_output([CC, '--print-multi-lib'], text=True):
+            self.skipTest('no rv32imafc/ilp32f multilib')
+        self._prepare('needle3', tokens='2,10,20,30,40', max_new=5)
+        for s, bits in ((1, 128), (2, 512)):
+            elf = self._build('vexii_soc', soc='cfu', extra=(
+                'CACTUS_QK_BATCH=1', f'VPU_SCHEDULE={s}', f'VLEN={bits}'))
+            report = inspect_elf(self.case, elf, soc='cfu')
+            self.assertTrue(report['fits'] and report['qk_batch'])
+            self.assertEqual((report['cfu_schedule'], report['cfu_vlen'], report['cfu_vregs']),
+                             (s, bits, 2 if s == 1 else 4))
+            # Corrupt the first scheduled v0 LOAD: keep opcode and address
+            # intact, but target an undeclared register rather than v0.
+            blob = bytearray(elf.read_bytes())
+            pos = blob.index(struct.pack('<I', 0x0084200b)) + 4
+            while pos < len(blob):
+                word, = struct.unpack_from('<I', blob, pos)
+                if word & 0xfff07fff == 0x400b:
+                    break
+                pos += 4 if word & 3 == 3 else 2
+            self.assertLess(pos, len(blob))
+            struct.pack_into('<I', blob, pos, word | 3 << 20)
+            elf.write_bytes(blob)
+            with self.assertRaisesRegex(ValueError, 'VPU Q8 override'):
+                inspect_elf(self.case, elf, soc='cfu')
 
     def test_cq_planes_fixture(self):
         from deploy.vexii.rtl.cq_planes import generate

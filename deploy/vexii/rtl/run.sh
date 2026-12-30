@@ -29,6 +29,10 @@ if [[ -z $classpath ]]; then
   [[ -s $cpfile ]] || fail 'build with sbt compile "export Runtime / fullClasspath" or set VEXII_CLASSPATH'
   classpath=$(<"$cpfile")
 fi
+if [[ -n ${VPU_CLASSES:-} ]]; then
+  [[ ${SOC_MODE:-} == cfu && -f $VPU_CLASSES/vexiiriscv/soc/mico/VpuCfu.class ]] || fail 'expected VPU_CLASSES overlay and SOC_MODE=cfu'
+  classpath="$(realpath "$VPU_CLASSES"):$classpath"
+fi
 IFS=: read -ra entries <<<"$classpath"
 plugin=''
 for entry in "${entries[@]}"; do

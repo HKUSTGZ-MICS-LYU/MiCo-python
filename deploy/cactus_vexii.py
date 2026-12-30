@@ -212,7 +212,8 @@ def inspect_elf(directory, elf, ram_bytes=64 << 20, *, soc=None):
     if (address('_sp') != loads[-1][2] + loads[-1][5] or not address('__stack_size') or
             not loads[-1][2] + loads[-1][4] <= address('_end') <= address('_sp') - address('__stack_size')):
         raise ValueError('stack missing or overlapping static data')
-    name = 'MiCo_Q8_MatMul'
+    batched = 'MiCo_Q8_MatVecStrided' in symbols
+    name = 'MiCo_Q8_MatVecStrided' if batched else 'MiCo_Q8_MatMul'
     start = address(name)
     code = contents(loads[0], start, start + symbols[name][1])
     # Count instruction sites, not matches in the weights or the upper half
@@ -229,12 +230,34 @@ def inspect_elf(directory, elf, ram_bytes=64 << 20, *, soc=None):
         raise ValueError('missing strong MiCo Q8 override')
     extra = {}
     if soc == 'cfu':
-        # Enable, fence.i, CONFIG(8,8), LOAD a5->v0 / a6->v1, VDOT v0,v1->t0
-        # emitted by the non-legacy VpuCfu kernel. LOAD alone is ambiguous.
-        required = {0xbc032073, 0x0000100f, 0x0084200b, 0x0007c00b, 0x0018400b, 0x0010128b}
-        if sites or not required.issubset(words) or address('__mico_cfu_vlen') != 128:
-            raise ValueError('expected SoC VPU Q8 override; check OPT=cfu VLEN=128 and BUILD')
-        extra.update(cfu_vlen=128, vdot_sites=words.count(0x0010128b))
+        # The scheduled implementation allows GCC to allocate the scalar
+        # operands. Validate bank numbers, not just the custom-0 opcode.
+        if '__mico_cfu_vlen' not in symbols:
+            raise ValueError('expected SoC VPU Q8 override; missing __mico_cfu_vlen')
+        vlen = address('__mico_cfu_vlen')
+        schedule = symbols.get('__mico_cfu_schedule', (0,))[0]
+        regs = symbols.get('__mico_cfu_vregs', (2,))[0]
+        required = {0xbc032073, 0x0000100f, 0x0084200b}
+        if batched or schedule:
+            loads_q8 = [w for w in words if w & 0xfe00707f == 0x400b]
+            dots = [w for w in words if w & 0xfe00707f == 0x100b]
+            keys = {1, 2} if schedule == 2 else {1}
+            valid = (schedule in (0, 1, 2) and regs == (4 if schedule == 2 else 2) and
+                     '__mico_cfu_vregs' in symbols and '__mico_cfu_schedule' in symbols and
+                     all((w >> 7 & 31) == 0 and (w >> 15 & 31) for w in loads_q8) and
+                     all((w >> 15 & 31) == 0 and (w >> 7 & 31) for w in dots) and
+                     {w >> 20 & 31 for w in loads_q8} == keys | {0} and
+                     {w >> 20 & 31 for w in dots} == keys)
+            extra.update(cfu_schedule=schedule, cfu_vregs=regs, qk_batch=batched)
+        else:
+            # Historical two-register kernels used fixed a5/a6 and t0.
+            required.update((0x0007c00b, 0x0018400b, 0x0010128b))
+            valid = regs == 2
+            dots = [w for w in words if w == 0x0010128b]
+        if (sites or not required.issubset(words) or not valid or
+                vlen not in ((128, 256, 512) if batched else (128,))):
+            raise ValueError('expected SoC VPU Q8 override; check OPT=cfu, VLEN, schedule and BUILD')
+        extra.update(cfu_vlen=vlen, vdot_sites=len(dots))
     elif not sites or '__mico_cfu_vlen' in symbols:
         raise ValueError('missing strong MiCo Q8 SIMD override; check OPT=simd and BUILD')
     if soc:

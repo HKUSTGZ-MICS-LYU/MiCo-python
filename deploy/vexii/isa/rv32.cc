@@ -34,11 +34,12 @@ reg_t v4s8(processor_t* core, insn_t insn, reg_t pc) {
     return int32_t(pc + 4);
 }
 
-// MiCoSoc with VpuCfu, two 128-bit banks. Model full vector loads, not
-// register aliases of the scalar SIMD opcode. There is no cache/timing model.
+// MiCoSoc VpuCfu. Retire each LOAD atomically in program order: scoreboard
+// hazards and beat-level chaining affect RTL timing, not the Q8 ISA result.
 struct {
-    uint64_t bank[2][2]{};
-    bool valid[2]{};
+    unsigned regs = 2, beats = 2; // default VLEN=128, fixed 64-bit TileLink
+    uint64_t bank[4][8]{};
+    bool valid[4]{};
     uint64_t configs = 0, loads = 0, dots = 0;
 } vpu;
 
@@ -52,20 +53,20 @@ reg_t cfu(processor_t* core, insn_t insn, reg_t pc) {
         ++vpu.configs;
         break;
     case 4: {  // LOAD: only rs1 names an XPR; rs2 selects a vector bank.
-        if (b > 1 || insn.rd()) throw trap_illegal_instruction(insn.bits());
+        if (b >= vpu.regs || insn.rd()) throw trap_illegal_instruction(insn.bits());
         const uint32_t addr = x[a];
         if (addr & 7) throw trap_load_address_misaligned(false, addr, 0, 0);
-        for (unsigned i = 0; i < 2; ++i)
+        for (unsigned i = 0; i < vpu.beats; ++i)
             vpu.bank[b][i] = core->get_mmu()->load<uint64_t>(addr + 8 * i);
         vpu.valid[b] = true;
         ++vpu.loads;
         break;
     }
     case 1: {  // VDOT: signed bytes, returning the entire vector sum.
-        if (!vpu.configs || a > 1 || b > 1 || !vpu.valid[a] || !vpu.valid[b])
+        if (!vpu.configs || a >= vpu.regs || b >= vpu.regs || !vpu.valid[a] || !vpu.valid[b])
             throw trap_illegal_instruction(insn.bits());
         int32_t sum = 0;
-        for (unsigned i = 0; i < 2; ++i)
+        for (unsigned i = 0; i < vpu.beats; ++i)
             for (unsigned shift = 0; shift < 64; shift += 8)
                 sum += int8_t(vpu.bank[a][i] >> shift) * int8_t(vpu.bank[b][i] >> shift);
         x.write(insn.rd(), sum);
@@ -150,7 +151,17 @@ uint64_t limit() {
 int run(const char* elf) {
     const auto max = limit();
     const auto vlen = std::getenv("CFU_VLEN");
-    if (vlen && std::strcmp(vlen, "128")) throw std::invalid_argument("only CFU_VLEN=128 is supported");
+    if (vlen) {
+        if (!std::strcmp(vlen, "128")) vpu.beats = 2;
+        else if (!std::strcmp(vlen, "256")) vpu.beats = 4;
+        else if (!std::strcmp(vlen, "512")) vpu.beats = 8;
+        else throw std::invalid_argument("CFU_VLEN must be 128, 256 or 512");
+    }
+    if (const auto regs = std::getenv("CFU_VREGS")) {
+        if (!vlen) throw std::invalid_argument("CFU_VREGS requires CFU_VLEN");
+        if (!std::strcmp(regs, "4")) vpu.regs = 4;
+        else if (std::strcmp(regs, "2")) throw std::invalid_argument("CFU_VREGS must be 2 or 4");
+    }
     Elf32_Ehdr eh{};
     if (!std::ifstream(elf, std::ios::binary).read(reinterpret_cast<char*>(&eh), sizeof eh)
         || !IS_ELF32(eh) || !IS_ELFLE(eh) || !IS_ELF_RISCV(eh) || !IS_ELF_EXEC(eh)
@@ -159,8 +170,13 @@ int run(const char* elf) {
     Board board(vlen != nullptr);
     reg_t entry;
     auto syms = load_elf(elf, &board, &entry, 0, 32);
-    if (board.soc && syms.count("__mico_cfu_vlen") && syms.at("__mico_cfu_vlen") != 128)
-        throw std::runtime_error("ELF __mico_cfu_vlen does not match CFU_VLEN=128");
+    if (board.soc && syms.count("__mico_cfu_vlen") && syms.at("__mico_cfu_vlen") != 64 * vpu.beats)
+        throw std::runtime_error(std::string("ELF __mico_cfu_vlen does not match CFU_VLEN=") + vlen);
+    if (board.soc && syms.count("__mico_cfu_vregs")) {
+        const auto need = syms.at("__mico_cfu_vregs");
+        if ((need != 2 && need != 4) || need > vpu.regs)
+            throw std::runtime_error("invalid or insufficient CFU_VREGS for ELF __mico_cfu_vregs");
+    }
     if (!board.addr_to_mem(entry) || !syms.count("pass") || !syms.count("fail")
         || !board.addr_to_mem(syms.at("pass")) || !board.addr_to_mem(syms.at("fail"))
         || syms.at("pass") == syms.at("fail"))
@@ -213,8 +229,9 @@ int run(const char* elf) {
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
     const uint64_t retired = s.minstret->read();
     if (board.soc)
-        std::fprintf(stderr, "[isa] CFU_VLEN=128 cfu_config=%" PRIu64 " cfu_load=%" PRIu64
-                     " cfu_vdot=%" PRIu64 "\n", vpu.configs, vpu.loads, vpu.dots);
+        std::fprintf(stderr, "[isa] CFU_VLEN=%u cfu_config=%" PRIu64 " cfu_load=%" PRIu64
+                     " cfu_vdot=%" PRIu64 " CFU_VREGS=%u\n", 64 * vpu.beats, vpu.configs,
+                     vpu.loads, vpu.dots, vpu.regs);
     std::fprintf(stderr, "[isa] instret=%" PRIu64 " v4s8=%" PRIu64 " seconds=%.6f MIPS=%.2f\n",
                  retired, macs, seconds, retired / seconds / 1e6);
     return status;

@@ -95,3 +95,26 @@ python -m deploy.vexii.rtl.soc_bench output/fresh-qk qk
 The paired benchmark checks application output and dynamic instruction counts
 before taking medians. See [Cactus on the CFU](../../../doc/CACTUS_CFU.md) for
 the probe, tiny decoder, CQ bit planes, full-model ISA runs and measured limits.
+
+## Optional scheduled VPU (not BitNet)
+
+See [software, hardware profiles and results](../../../doc/MICO_VPU.md).
+`vpu-classes.sh` compiles the modified VPU and MiCoSoc sources in the hardware
+submodule against the existing `VEXII_DIR` build above. It returns a class
+directory to prepend to the existing classpath. Use a fresh `VPU_BUILD` and
+`RTL_WORK` after changing dependencies in place. The default `run.sh` still
+supports the old 128/128/64 two-register configuration without this overlay.
+
+```bash
+export VPU_BUILD="$PWD/output/vpu-classes"
+DRIVER=deploy/vexii/rtl
+VPU_CLASSES=$("$DRIVER/vpu-classes.sh")
+VPU_CLASSES="$VPU_CLASSES" "$DRIVER/check-vpu.sh" both:512:128:4 both:256:64:4:pipe:fast
+python -m deploy.vexii.rtl.vpu_bench output/compare-vpu --vlen 512 --mac 128 --regs 4
+```
+
+`VPU_MODE=legacy|async|score|chain|both`, `VPU_VLEN`, `VPU_MAC`, `VPU_REGS`
+and `VPU_PIPE=0|1` select the SoC implementation when `SOC_MODE=cfu`.
+`VPU_MONITOR=1` checks tagged read completions and counts MAC slices while a
+source or an independent vector load is outstanding. It is not a bandwidth
+counter. The testbench always uses a 64-bit TileLink data path.
